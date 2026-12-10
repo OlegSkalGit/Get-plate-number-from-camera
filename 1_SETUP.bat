@@ -68,7 +68,11 @@ if %ERRORLEVEL% neq 0 (
     echo ^(Завантаження OpenCV, ONNX Runtime, PyAV, FFmpeg та psutil може зайняти 1-2 хвилини^)
     echo.
     ".venv\Scripts\python.exe" -m pip install --upgrade pip
-    ".venv\Scripts\python.exe" -m pip install opencv-python numpy pillow onnxruntime pyyaml fast-alpr fast-plate-ocr imageio-ffmpeg psutil av
+    if exist "requirements.txt" (
+        ".venv\Scripts\python.exe" -m pip install -r requirements.txt
+    ) else (
+        ".venv\Scripts\python.exe" -m pip install opencv-python numpy pillow onnxruntime pyyaml fast-alpr fast-plate-ocr imageio-ffmpeg psutil av
+    )
     if !ERRORLEVEL! neq 0 (
         echo.
         echo ===============================================================================================

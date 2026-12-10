@@ -8,7 +8,7 @@ import traceback
 from datetime import datetime, date
 from functools import lru_cache
 
-from scripts.core.i18n import tr
+from scripts.core.i18n import tr, get_language
 
 
 def _tr_mod(mid: str, subkey: str, fallback: str, **kwargs) -> str:
@@ -67,20 +67,32 @@ class ModuleRegistry:
     Автоматично знаходить нові модулі, підхоплює оновлення файлів модулів
     або бібліотек і не дозволяє збою одного модуля зламати програму.
     """
-    def __init__(self, base_dir: str, extra_dirs=None):
+    def __init__(self, base_dir: str, extra_dirs=None, allow_hot_reload: bool = True):
         self.base_dir = os.path.abspath(base_dir)
         self._lock = threading.RLock()
         self._extra_dirs = [os.path.abspath(d) for d in (extra_dirs or [])]
+        self._allow_hot_reload = bool(allow_hot_reload)
 
-        self._modules = {}        # mod_id -> entry dict
-        self._errors = {}         # mod_id_or_file -> error info dict
-        self._file_sigs = {}      # path -> (mtime_ns, size)
+        self._modules = {}           # mod_id -> entry dict
+        self._errors = {}            # mod_id_or_file -> error info dict
+        self._file_sigs = {}         # path -> (mtime_ns, size)
+        self._ignored_helpers = {}   # path -> (mtime_ns, size) for .py without MODULE_SPEC
         self._last_scan_ts = 0.0
         self._generation = 0
         self._kind_cache = {}
         self._cap_cache = {}
+        self._help_cache_key = None
+        self._help_cache_val = {}
 
         self.scan_and_load(force=False)
+
+    def set_hot_reload_allowed(self, allowed: bool):
+        with self._lock:
+            self._allow_hot_reload = bool(allowed)
+
+    def is_hot_reload_allowed(self) -> bool:
+        with self._lock:
+            return bool(self._allow_hot_reload)
 
     def get_search_dirs(self) -> list:
         dirs = []
@@ -119,6 +131,7 @@ class ModuleRegistry:
 
     def _load_one_file(self, stem: str, fpath: str, is_reload: bool = False):
         mod_full_name = f"scripts.modules.{stem}"
+        prev_sys_mod = sys.modules.get(mod_full_name)
         try:
             importlib.invalidate_caches()
             spec = importlib.util.spec_from_file_location(mod_full_name, fpath)
@@ -126,7 +139,7 @@ class ModuleRegistry:
                 raise ImportError(tr("modreg.spec_error", "Failed to create import spec for {path}", path=fpath))
             py_mod = importlib.util.module_from_spec(spec)
             sys.modules[mod_full_name] = py_mod
-            # Читаємо й компілюємо напряму з вихідного файлу, щоб уникнути застарілого .pyc-кешу (1-сек квантування mtime)
+            # Читаємо й компілюємо напряму з вихідного файлу, щоб уникнути застарілого .pyc-кешу
             with open(fpath, "rb") as sf:
                 src_bytes = sf.read()
             code_obj = compile(src_bytes, fpath, "exec")
@@ -134,6 +147,11 @@ class ModuleRegistry:
 
             raw_spec = getattr(py_mod, "MODULE_SPEC", None)
             if not isinstance(raw_spec, dict) or not raw_spec.get("id"):
+                # Відновлюємо sys.modules для допоміжного файлу, якщо не плагін
+                if prev_sys_mod is not None:
+                    sys.modules[mod_full_name] = prev_sys_mod
+                else:
+                    sys.modules.pop(mod_full_name, None)
                 return None, None  # Звичайний допоміжний файл без MODULE_SPEC пропускаємо без помилки
 
             mod_id = str(raw_spec["id"]).strip()
@@ -162,6 +180,11 @@ class ModuleRegistry:
             }
             return entry, None
         except Exception as e:
+            # Відкат sys.modules, щоб не залишати напівініціалізований модуль
+            if prev_sys_mod is not None:
+                sys.modules[mod_full_name] = prev_sys_mod
+            else:
+                sys.modules.pop(mod_full_name, None)
             err = {
                 "id": stem,
                 "file": fpath,
@@ -176,72 +199,118 @@ class ModuleRegistry:
         а також оновлює динамічні можливості бібліотек у завантажених модулях.
         Повертає {'added': [...], 'updated': [...], 'removed': [...], 'errors': {...}, 'changed': bool}.
         """
+        importlib.invalidate_caches()
         with self._lock:
-            importlib.invalidate_caches()
             discovered = self._discover_module_files()
+            prev_modules_snap = dict(self._modules)
+            prev_ignored = dict(self._ignored_helpers)
+
+        current_paths = set(discovered.values())
+        to_load = []          # (stem, fpath, sig, prev_entry)
+        kept_entries = {}     # mod_id -> prev_entry
+        refresh_hooks = []    # [callable, ...]
+        new_ignored = {}
+        new_sigs = {}
+
+        for stem, fpath in discovered.items():
+            sig = _file_sig(fpath)
+            new_sigs[fpath] = sig
+            prev_entry = None
+            for me in prev_modules_snap.values():
+                if me["file"] == fpath:
+                    prev_entry = me
+                    break
+
+            if prev_entry is not None and not force and prev_entry["sig"] == sig:
+                kept_entries[prev_entry["id"]] = prev_entry
+                rf = prev_entry["spec"].get("refresh_capabilities")
+                if callable(rf):
+                    refresh_hooks.append((prev_entry["id"], rf))
+                continue
+
+            if prev_entry is None and not force and prev_ignored.get(fpath) == sig:
+                new_ignored[fpath] = sig
+                continue
+
+            to_load.append((stem, fpath, sig, prev_entry))
+
+        # Завантаження/перезавантаження файлів та refresh_capabilities поза self._lock,
+        # щоб уникнути взаємоблокувань із довільним кодом плагінів
+        loaded_results = []
+        for stem, fpath, sig, prev_entry in to_load:
+            is_upd = prev_entry is not None
+            entry, err = self._load_one_file(stem, fpath, is_reload=is_upd)
+            loaded_results.append((stem, fpath, sig, prev_entry, is_upd, entry, err))
+
+        for mid, rf in refresh_hooks:
+            try:
+                rf()
+            except Exception as e:
+                print(f"[ModuleRegistry] refresh_capabilities '{mid}': {e}")
+
+        with self._lock:
             added = []
             updated = []
             removed = []
 
-            current_paths = set(discovered.values())
             for old_path in list(self._file_sigs.keys()):
                 if old_path not in current_paths:
                     self._file_sigs.pop(old_path, None)
+            for old_path in list(self._ignored_helpers.keys()):
+                if old_path not in current_paths:
+                    self._ignored_helpers.pop(old_path, None)
 
-            # Визначаємо видалені модулі
             for mid in list(self._modules.keys()):
                 m_entry = self._modules[mid]
                 if m_entry["file"] not in current_paths:
                     self._modules.pop(mid, None)
                     removed.append(mid)
 
-            # Видаляємо застарілі помилки, якщо файл зник
             for ek in list(self._errors.keys()):
                 if self._errors[ek].get("file") not in current_paths:
                     self._errors.pop(ek, None)
 
-            new_modules = {}
-            for stem, fpath in discovered.items():
-                sig = _file_sig(fpath)
-                prev_entry = None
-                for me in self._modules.values():
-                    if me["file"] == fpath:
-                        prev_entry = me
-                        break
-
-                if prev_entry is not None and not force and prev_entry["sig"] == sig:
-                    # Файл не змінився — оновлюємо лише динамічні можливості бібліотек, якщо є hook
-                    rf = prev_entry["spec"].get("refresh_capabilities")
-                    if callable(rf):
-                        try:
-                            rf()
-                        except Exception:
-                            pass
-                    new_modules[prev_entry["id"]] = prev_entry
-                    self._file_sigs[fpath] = sig
-                    continue
-
-                is_upd = prev_entry is not None
-                entry, err = self._load_one_file(stem, fpath, is_reload=is_upd)
+            new_modules = dict(kept_entries)
+            for stem, fpath, sig, prev_entry, is_upd, entry, err in loaded_results:
                 self._file_sigs[fpath] = sig
                 if err is not None:
                     self._errors[stem] = err
+                    # Зберігаємо попередній робочий модуль при збої гарячого перезавантаження
+                    if prev_entry is not None and prev_entry["id"] not in new_modules:
+                        new_modules[prev_entry["id"]] = prev_entry
+                    print(f"[ModuleRegistry] Помилка завантаження модуля '{stem}' ({fpath}): {err['error']}")
+                elif entry is None:
+                    new_ignored[fpath] = sig
+                    self._errors.pop(stem, None)
                     if prev_entry is not None and prev_entry["id"] not in removed:
                         removed.append(prev_entry["id"])
-                    print(f"[ModuleRegistry] Помилка завантаження модуля '{stem}' ({fpath}): {err['error']}")
-                elif entry is not None:
+                else:
+                    mod_id = entry["id"]
+                    if mod_id in new_modules and new_modules[mod_id]["file"] != fpath:
+                        dup_err = {
+                            "id": stem,
+                            "file": fpath,
+                            "error": f"Duplicate module id '{mod_id}' (already loaded from {new_modules[mod_id]['file']})",
+                            "traceback": "",
+                        }
+                        self._errors[stem] = dup_err
+                        print(f"[ModuleRegistry] {dup_err['error']}")
+                        continue
                     self._errors.pop(stem, None)
-                    self._errors.pop(entry["id"], None)
-                    new_modules[entry["id"]] = entry
+                    self._errors.pop(mod_id, None)
+                    new_modules[mod_id] = entry
                     if is_upd:
-                        updated.append(entry["id"])
+                        updated.append(mod_id)
                     else:
-                        added.append(entry["id"])
+                        added.append(mod_id)
 
-            # Зливаємо без втрати вже завантажених, якщо був неперехоплений збій іншого
+            for fpath, sig in new_sigs.items():
+                self._file_sigs[fpath] = sig
+            self._ignored_helpers = new_ignored
             self._modules = new_modules
             self._kind_cache.clear()
             self._cap_cache.clear()
+            self._help_cache_key = None
             changed = bool(added or updated or removed or force)
             if changed:
                 self._generation += 1
@@ -259,6 +328,15 @@ class ModuleRegistry:
     def check_for_updates(self) -> dict:
         """Швидка перевірка на появу/зміну/видалення файлів у scripts/modules/."""
         with self._lock:
+            if not self._allow_hot_reload:
+                return {
+                    "added": [],
+                    "updated": [],
+                    "removed": [],
+                    "errors": copy.deepcopy(self._errors),
+                    "changed": False,
+                    "generation": self._generation,
+                }
             discovered = self._discover_module_files()
             paths_now = set(discovered.values())
             paths_known = set(self._file_sigs.keys())
@@ -268,9 +346,16 @@ class ModuleRegistry:
                     if _file_sig(fpath) != self._file_sigs.get(fpath):
                         need_scan = True
                         break
-        if need_scan:
-            return self.scan_and_load(force=False)
-        return {"added": [], "updated": [], "removed": [], "errors": copy.deepcopy(self._errors), "changed": False, "generation": self._generation}
+            if not need_scan:
+                return {
+                    "added": [],
+                    "updated": [],
+                    "removed": [],
+                    "errors": copy.deepcopy(self._errors),
+                    "changed": False,
+                    "generation": self._generation,
+                }
+        return self.scan_and_load(force=False)
 
     def refresh_libraries_capabilities(self):
         """Повідомляє всі активні модулі перечитати стан зовнішніх бібліотек (FFmpeg, ORT, fast_alpr тощо)."""
@@ -288,23 +373,24 @@ class ModuleRegistry:
     def list_modules(self, kind: str = None) -> list:
         with self._lock:
             cached = self._kind_cache.get(kind)
-            if cached is not None:
-                return list(cached)
-            vals = list(self._modules.values())
-            if kind is not None:
-                vals = [v for v in vals if v["spec"].get("kind") == kind]
-            vals.sort(key=lambda x: (int(x["spec"].get("order", 100)), str(x["id"])))
-            t_vals = tuple(vals)
-            self._kind_cache[kind] = t_vals
-            return list(t_vals)
+            if cached is None:
+                vals = list(self._modules.values())
+                if kind is not None:
+                    vals = [v for v in vals if v["spec"].get("kind") == kind]
+                vals.sort(key=lambda x: (int(x["spec"].get("order", 100)), str(x["id"])))
+                cached = tuple(vals)
+                self._kind_cache[kind] = cached
+            return [dict(v) for v in cached]
 
     def get_module(self, mod_id: str):
         with self._lock:
-            return self._modules.get(str(mod_id))
+            ent = self._modules.get(str(mod_id))
+            return dict(ent) if ent is not None else None
 
     def get_spec(self, mod_id: str):
-        ent = self.get_module(mod_id)
-        return ent["spec"] if ent else None
+        with self._lock:
+            ent = self._modules.get(str(mod_id))
+            return dict(ent["spec"]) if ent is not None else None
 
     def get_errors(self) -> dict:
         with self._lock:
@@ -317,13 +403,12 @@ class ModuleRegistry:
     def list_by_capability(self, cap_name: str) -> list:
         with self._lock:
             cached = self._cap_cache.get(cap_name)
-            if cached is not None:
-                return list(cached)
-            vals = [v for v in self._modules.values() if cap_name in (v["spec"].get("provides") or [])]
-            vals.sort(key=lambda x: (int(x["spec"].get("order", 100)), str(x["id"])))
-            t_vals = tuple(vals)
-            self._cap_cache[cap_name] = t_vals
-            return list(t_vals)
+            if cached is None:
+                vals = [v for v in self._modules.values() if cap_name in (v["spec"].get("provides") or [])]
+                vals.sort(key=lambda x: (int(x["spec"].get("order", 100)), str(x["id"])))
+                cached = tuple(vals)
+                self._cap_cache[cap_name] = cached
+            return [dict(v) for v in cached]
 
     def get_default_module_config(self, mod_id: str) -> dict:
         spec = self.get_spec(mod_id)
@@ -346,8 +431,15 @@ class ModuleRegistry:
         return out
 
     def get_all_help_entries(self) -> dict:
+        cur_lang = get_language()
+        with self._lock:
+            cache_key = (self._generation, cur_lang)
+            if self._help_cache_key == cache_key:
+                return dict(self._help_cache_val)
+            mods = list(self._modules.values())
+
         help_map = {}
-        for ent in self.list_modules():
+        for ent in mods:
             mid = ent["id"]
             mod_name = _tr_mod(mid, "name", ent["spec"].get("name", mid))
             raw_on_help = ent["spec"].get("on_help")
@@ -364,6 +456,11 @@ class ModuleRegistry:
                 k = fld.get("key")
                 if k and fld.get("help"):
                     help_map[f"{mid}.{k}"] = _tr_mod(mid, f"field.{k}.help", fld["help"])
+
+        with self._lock:
+            if self._generation == cache_key[0]:
+                self._help_cache_key = cache_key
+                self._help_cache_val = dict(help_map)
         return help_map
 
     def describe_modules_status(self) -> list:
@@ -379,7 +476,7 @@ class ModuleRegistry:
                 try:
                     lib_status = str(status_fn(self.base_dir))
                 except Exception as e:
-                    lib_status = tr("modreg.check_error", "Check error: {err}", err=e)
+                    lib_status = tr("modreg.check_error", "Check error: {err}", err=str(e))
                     status_ok = False
             if callable(ready_fn):
                 try:
@@ -405,7 +502,7 @@ class ModuleRegistry:
                 "version": "—",
                 "kind": "error",
                 "file": eobj.get("file", ""),
-                "status": tr("modreg.load_error", "Load error: {err}", err=eobj.get("error", "")),
+                "status": tr("modreg.load_error", "Load error: {err}", err=str(eobj.get("error", ""))),
                 "status_ok": False,
                 "error": eobj.get("traceback", ""),
             })
@@ -439,17 +536,19 @@ class ModuleRegistry:
                         "ok": False,
                         "downloaded": [],
                         "missing": [],
-                        "message": tr("modreg.check_error", "Check error: {err}", err=e),
+                        "message": tr("modreg.check_error", "Check error: {err}", err=str(e)),
                     }
             else:
                 st_fn = spec.get("get_status_summary")
                 msg = tr("mod.common.ready", "Ready")
+                is_ok = True
                 if callable(st_fn):
                     try:
                         msg = str(st_fn(self.base_dir))
                     except Exception as e:
-                        msg = tr("modreg.check_error", "Check error: {err}", err=e)
-                res = {"ok": True, "downloaded": [], "missing": [], "message": msg}
+                        msg = tr("modreg.check_error", "Check error: {err}", err=str(e))
+                        is_ok = False
+                res = {"ok": is_ok, "downloaded": [], "missing": [], "message": msg}
             results.append({
                 "id": mid,
                 "name": _tr_mod(mid, "name", spec.get("name", mid)),
@@ -481,7 +580,7 @@ class ModuleRegistry:
                         "ok": False,
                         "downloaded": [],
                         "missing": [],
-                        "message": tr("modreg.error_msg", "Error: {err}", err=e),
+                        "message": tr("modreg.error_msg", "Error: {err}", err=str(e)),
                     }
             else:
                 res = {"ok": True, "downloaded": [], "missing": [], "message": tr("mod.common.ready", "Ready")}

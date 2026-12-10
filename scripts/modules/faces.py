@@ -368,7 +368,16 @@ def estimate_head_pose_pnp(landmarks, frame_w=640, frame_h=640):
 
     rmat, _ = cv2.Rodrigues(rvec)
     angles, _, _, _, _, _ = cv2.RQDecomp3x3(rmat)
-    return float(angles[1]), float(angles[0]), float(angles[2])
+
+    def _norm_euler(deg: float) -> float:
+        a = ((float(deg) + 180.0) % 360.0) - 180.0
+        if a > 90.0:
+            a -= 180.0
+        elif a < -90.0:
+            a += 180.0
+        return a
+
+    return _norm_euler(angles[1]), _norm_euler(angles[0]), _norm_euler(angles[2])
 
 
 def evaluate_frontal_face(landmarks, box, min_size=20, max_yaw=32.0, max_pitch=28.0, frame_w=640, frame_h=640):
@@ -426,7 +435,8 @@ def _build_ort_session(model_path: str, providers=None, intra_op_threads: int = 
         pass
     opts = ort.SessionOptions()
     opts.log_severity_level = 3
-    opts.intra_op_num_threads = max(1, int(intra_op_threads))
+    cpu_cnt = os.cpu_count() or 4
+    opts.intra_op_num_threads = max(1, min(int(intra_op_threads), max(1, cpu_cnt - 1)))
     opts.inter_op_num_threads = 1
     opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
     opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
@@ -459,10 +469,18 @@ class SCRFDDetector:
         self.model_path = model_path
         self.input_size = input_size
         self._lock = threading.Lock()
+        self._anchor_lock = threading.Lock()
         self._anchor_cache = {}
         self.session = _build_ort_session(model_path, providers=providers, intra_op_threads=intra_op_threads)
         self.active_providers = self.session.get_providers()
-        self.input_name = self.session.get_inputs()[0].name
+        in0 = self.session.get_inputs()[0]
+        self.input_name = in0.name
+        self._supports_batch = True
+        try:
+            if in0.shape and isinstance(in0.shape[0], int) and in0.shape[0] > 0:
+                self._supports_batch = False
+        except Exception:
+            pass
         self._init_params()
 
     def _init_params(self):
@@ -471,15 +489,19 @@ class SCRFDDetector:
         num_outputs = len(outputs)
 
         if num_outputs == 6:
-            self.fmc = 2
+            self.fmc = 3
             self._feat_stride_fpn = [8, 16, 32]
             self.has_kps = False
         elif num_outputs == 9:
             self.fmc = 3
             self._feat_stride_fpn = [8, 16, 32]
             self.has_kps = True
-        elif num_outputs in (10, 15):
-            self.fmc = 3 if num_outputs == 10 else 5
+        elif num_outputs == 10:
+            self.fmc = 5
+            self._feat_stride_fpn = [8, 16, 32, 64, 128]
+            self.has_kps = False
+        elif num_outputs == 15:
+            self.fmc = 5
             self._feat_stride_fpn = [8, 16, 32, 64, 128]
             self.has_kps = True
         else:
@@ -489,15 +511,17 @@ class SCRFDDetector:
 
     def _get_anchors(self, target_w: int, target_h: int, stride: int, num_anchors: int):
         key = (target_w, target_h, stride, num_anchors)
-        cached = self._anchor_cache.get(key)
-        if cached is not None:
-            return cached
+        with self._anchor_lock:
+            cached = self._anchor_cache.get(key)
+            if cached is not None:
+                return cached
         height, width = target_h // stride, target_w // stride
         anchor_centers = np.stack(np.mgrid[:height, :width][::-1], axis=-1).astype(np.float32)
         anchor_centers = (anchor_centers * stride).reshape((-1, 2))
         if num_anchors > 1:
             anchor_centers = np.repeat(anchor_centers, num_anchors, axis=0)
-        self._anchor_cache[key] = anchor_centers
+        with self._anchor_lock:
+            self._anchor_cache[key] = anchor_centers
         return anchor_centers
 
     def detect(self, img, conf_thresh=0.40):
@@ -793,39 +817,60 @@ class _BaseFaceDB:
         if cur_sig != self._db_sig:
             self._load_database_locked()
 
-    def _save_all_database_locked(self):
-        """Атомарний перезапис faces.txt через тимчасовий файл та резервну копію."""
+    def _build_database_lines_locked(self) -> list:
+        lines = ["# UniqueFaceID,FaceName,Ignore,VectorGallery\n"]
+        for r in self.known_templates:
+            ign_str = "true" if r.get("ignore", False) else "false"
+            safe_name = sanitize_csv_field(r.get("name", r["id"]), fallback=r["id"])
+            gallery = r.get("gallery") or [r["vector"]]
+            gal_strs = [" ".join(f"{x:.6f}" for x in v) for v in gallery[:4]]
+            lines.append(f"{r['id']},{safe_name},{ign_str},{'|'.join(gal_strs)}\n")
+        return lines
+
+    def _write_database_lines(self, lines: list):
+        io_lock = getattr(self, "_save_io_lock", None)
+        if io_lock is None:
+            io_lock = threading.Lock()
+            self._save_io_lock = io_lock
+        with io_lock:
+            db_dir = os.path.dirname(os.path.abspath(self.db_path))
+            os.makedirs(db_dir, exist_ok=True)
+            tmp_path = f"{self.db_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+            bak_path = f"{self.db_path}.bak"
+            try:
+                with open(tmp_path, "w", encoding="utf-8", newline="\n") as f:
+                    f.writelines(lines)
+                    f.flush()
+                    try:
+                        os.fsync(f.fileno())
+                    except Exception:
+                        pass
+                if os.path.exists(self.db_path):
+                    try:
+                        shutil.copy2(self.db_path, bak_path)
+                    except Exception:
+                        pass
+                os.replace(tmp_path, self.db_path)
+                with self._db_lock:
+                    self._db_sig = self._file_sig(self.db_path)
+            except Exception:
+                try:
+                    if os.path.exists(tmp_path):
+                        os.remove(tmp_path)
+                except Exception:
+                    pass
+                raise
+
+    def _save_all_database_locked(self, async_write: bool = False):
+        """Атомарний перезапис faces.txt через тимчасовий файл та резервну копію без вікна відсутності файлу."""
         if not getattr(self, "allow_disk_write", True):
             return
-        db_dir = os.path.dirname(os.path.abspath(self.db_path))
-        os.makedirs(db_dir, exist_ok=True)
-        tmp_path = f"{self.db_path}.tmp"
-        bak_path = f"{self.db_path}.bak"
-
-        with open(tmp_path, "w", encoding="utf-8", newline="\n") as f:
-            f.write("# UniqueFaceID,FaceName,Ignore,VectorGallery\n")
-            for r in self.known_templates:
-                ign_str = "true" if r.get("ignore", False) else "false"
-                safe_name = sanitize_csv_field(r.get("name", r["id"]), fallback=r["id"])
-                gallery = r.get("gallery") or [r["vector"]]
-                gal_strs = [" ".join(f"{x:.6f}" for x in v) for v in gallery[:4]]
-                f.write(f"{r['id']},{safe_name},{ign_str},{'|'.join(gal_strs)}\n")
-            f.flush()
-            try:
-                os.fsync(f.fileno())
-            except Exception:
-                pass
-
-        if os.path.exists(self.db_path):
-            try:
-                if os.path.exists(bak_path):
-                    os.remove(bak_path)
-                os.replace(self.db_path, bak_path)
-            except Exception:
-                pass
-        os.replace(tmp_path, self.db_path)
-        self._db_sig = self._file_sig(self.db_path)
+        lines = self._build_database_lines_locked()
         self._invalidate_gallery_cache_locked()
+        if async_write:
+            submit_io(self._write_database_lines, lines, critical=True)
+            return
+        self._write_database_lines(lines)
 
     def _next_unique_id_locked(self) -> str:
         """Генерує унікальний UUID v4 для кожного нового обличчя в базі."""
@@ -854,20 +899,35 @@ class _BaseFaceDB:
         cur_len = len(self.known_templates)
         if self._gallery_built_gen == self._db_gen and self._gallery_built_len == cur_len:
             return
-        rows = []
-        owners = []
-        owner_uids = []
+        dim_counts = {}
+        raw_items = []
         for idx, record in enumerate(self.known_templates):
             uid = record["id"]
             gallery = record.get("gallery") or [record["vector"]]
             for v in gallery:
-                rows.append(np.asarray(v, dtype=np.float32))
-                owners.append(idx)
-                owner_uids.append(uid)
-        if rows:
-            self._gallery_mat = np.vstack(rows).astype(np.float32, copy=False)
-            self._gallery_owner_idx = np.asarray(owners, dtype=np.int32)
-            self._gallery_owner_uids = owner_uids
+                arr = np.asarray(v, dtype=np.float32).reshape(-1)
+                if arr.size == 0:
+                    continue
+                dim_counts[arr.size] = dim_counts.get(arr.size, 0) + 1
+                raw_items.append((arr, idx, uid))
+        if raw_items:
+            target_dim = max(dim_counts.items(), key=lambda kv: kv[1])[0]
+            rows = []
+            owners = []
+            owner_uids = []
+            for arr, idx, uid in raw_items:
+                if arr.size == target_dim:
+                    rows.append(arr)
+                    owners.append(idx)
+                    owner_uids.append(uid)
+            if rows:
+                self._gallery_mat = np.vstack(rows).astype(np.float32, copy=False)
+                self._gallery_owner_idx = np.asarray(owners, dtype=np.int32)
+                self._gallery_owner_uids = owner_uids
+            else:
+                self._gallery_mat = None
+                self._gallery_owner_idx = None
+                self._gallery_owner_uids = []
         else:
             self._gallery_mat = None
             self._gallery_owner_idx = None
@@ -879,6 +939,10 @@ class _BaseFaceDB:
     def _find_best_match_locked_in(templates, norm_emb, exclude_uids=None):
         if not templates:
             return -1, -1.0
+        q = np.asarray(norm_emb, dtype=np.float32).reshape(-1)
+        q_dim = int(q.shape[0])
+        if q_dim <= 0:
+            return -1, -1.0
         excl = exclude_uids or set()
         rows = []
         owners = []
@@ -887,24 +951,13 @@ class _BaseFaceDB:
                 continue
             gallery = record.get("gallery", [record["vector"]])
             for v in gallery:
-                rows.append(np.asarray(v, dtype=np.float32))
-                owners.append(idx)
+                arr = np.asarray(v, dtype=np.float32).reshape(-1)
+                if arr.shape[0] == q_dim:
+                    rows.append(arr)
+                    owners.append(idx)
         if not rows:
             return -1, -1.0
         mat = np.vstack(rows).astype(np.float32, copy=False)
-        q = np.asarray(norm_emb, dtype=np.float32)
-        if mat.shape[1] != q.shape[0]:
-            best_idx = -1
-            best_sim = -1.0
-            for idx, record in enumerate(templates):
-                if record["id"] in excl:
-                    continue
-                gallery = record.get("gallery", [record["vector"]])
-                sim = max(float(np.dot(norm_emb, v)) for v in gallery)
-                if sim > best_sim:
-                    best_sim = sim
-                    best_idx = idx
-            return best_idx, best_sim
         sims = mat @ q
         pos = int(np.argmax(sims))
         best_sim = float(sims[pos])
@@ -974,7 +1027,8 @@ class _BaseFaceDB:
             if not os.path.isdir(faces_dir):
                 continue
             for root_dir, _, files in os.walk(faces_dir):
-                if "_staging" in root_dir:
+                rel_p = [p.lower() for p in os.path.relpath(root_dir, faces_dir).split(os.sep) if p and p != "."]
+                if "_staging" in rel_p:
                     continue
                 for fname in files:
                     if not fname.lower().endswith(".json"):
@@ -1038,6 +1092,14 @@ class _BaseFaceDB:
 
         events_by_person = {r["id"]: [] for r in recs}
         unassigned_events = []
+        arch_idx = None
+        try:
+            from scripts.core.archive_index import get_archive_index
+            arch_root_cand = os.path.dirname(os.path.dirname(os.path.abspath(self.db_path)))
+            if arch_root_cand and os.path.isdir(arch_root_cand):
+                arch_idx = get_archive_index(arch_root_cand, read_only=not getattr(self, "allow_disk_write", True))
+        except Exception:
+            arch_idx = None
 
         for cam in (cameras_info or []):
             cam_uid = str(cam.get("uuid") or "")
@@ -1048,10 +1110,28 @@ class _BaseFaceDB:
                 continue
 
             for root_dir, _, files in os.walk(faces_dir):
-                if "_staging" in root_dir:
-                    continue
                 rel_dir = os.path.relpath(root_dir, faces_dir)
+                rel_parts = [p.lower() for p in rel_dir.split(os.sep) if p and p != "."]
+                if "_staging" in rel_parts:
+                    continue
                 day_key = rel_dir if rel_dir != "." else ""
+                cached_rows = arch_idx.get_cached_dir("faces", root_dir) if arch_idx is not None else None
+                if cached_rows is not None:
+                    for row in cached_rows:
+                        ev = dict(row)
+                        ev["camera_uuid"] = cam_uid
+                        ev["camera_name"] = cam_name
+                        p_uid = ev.get("person_uuid") or ""
+                        if p_uid in rec_by_id:
+                            ev["in_db"] = True
+                            ev["person_name"] = rec_by_id[p_uid]["name"]
+                            events_by_person.setdefault(p_uid, []).append(ev)
+                        else:
+                            ev["in_db"] = False
+                            unassigned_events.append(ev)
+                    continue
+
+                dir_rows = []
                 for fname in files:
                     lower = fname.lower()
                     if not lower.endswith((".jpg", ".jpeg", ".png")):
@@ -1139,10 +1219,13 @@ class _BaseFaceDB:
                         "meta_path": meta_path if os.path.exists(meta_path) else "",
                         "filename": fname,
                     }
+                    dir_rows.append(ev)
                     if in_db:
                         events_by_person[p_uid].append(ev)
                     else:
                         unassigned_events.append(ev)
+                if arch_idx is not None:
+                    arch_idx.put_cached_dir("faces", root_dir, dir_rows)
 
         summary = {}
         for uid, ev_list in events_by_person.items():
@@ -1274,10 +1357,12 @@ class _BaseFaceDB:
         person_crops_map: dict = None,
         min_similarity: float = 0.45,
         max_candidates: int = 8,
+        precomputed_emb=None,
+        precomputed_sh=None,
     ) -> dict:
         """
         Обчислює ембедінг вказаного кропу й реаналізує базу облич та збережених кропів на диску
-        (окрім exclude_uids), повертаючи ранжований список найближчих кандидатів.
+        (окрім exclude_uids) пакетно (batch), повертаючи ранжований список найближчих кандидатів.
         """
         embedder = self._get_embedder()
         if embedder is None:
@@ -1286,7 +1371,11 @@ class _BaseFaceDB:
         if not crop_path or not os.path.exists(crop_path):
             return {"ok": False, "error": tr("mod.faces.err.crop_missing_disk", "Face crop file was not found on disk.")}
 
-        target_emb, sh, _ = self._compute_crop_embedding_and_sharpness(crop_path)
+        if precomputed_emb is not None:
+            target_emb = precomputed_emb
+            sh = float(precomputed_sh or 0.0)
+        else:
+            target_emb, sh, _ = self._compute_crop_embedding_and_sharpness(crop_path)
         if target_emb is None:
             return {"ok": False, "error": tr("mod.faces.err.crop_read_or_embed", "Failed to read crop image or compute embedding.")}
 
@@ -1306,13 +1395,11 @@ class _BaseFaceDB:
             ]
 
         norm_target = os.path.normpath(crop_path)
-        ranked = []
+        rec_cands = {}
+        uniq_paths = []
+        seen_norm_paths = set()
         for rec in snap_recs:
             uid = rec["id"]
-            gal_sim = max(float(np.dot(target_emb, v)) for v in rec["gallery"])
-
-            crop_sim = -1.0
-            matched_crop = ""
             cands_to_probe = []
             if person_crops_map and uid in person_crops_map:
                 cands_to_probe.extend(
@@ -1323,17 +1410,51 @@ class _BaseFaceDB:
             if tp and os.path.exists(tp) and os.path.normpath(tp) != norm_target:
                 if os.path.normpath(tp) not in {os.path.normpath(p) for p in cands_to_probe}:
                     cands_to_probe.append(tp)
-
+            rec_cands[uid] = cands_to_probe
             for cp in cands_to_probe:
+                ncp = os.path.normpath(cp)
+                if ncp not in seen_norm_paths:
+                    seen_norm_paths.add(ncp)
+                    uniq_paths.append(cp)
+
+        emb_by_path = {}
+        if uniq_paths:
+            loaded_pairs = []
+            for cp in uniq_paths:
                 try:
-                    c_emb, _, _ = self._compute_crop_embedding_and_sharpness(cp)
-                    if c_emb is not None:
-                        s_val = float(np.dot(target_emb, c_emb))
-                        if s_val > crop_sim:
-                            crop_sim = s_val
-                            matched_crop = cp
+                    img = _imread_bgr(cp)
+                    if img is not None and getattr(img, "size", 0) > 0:
+                        if img.shape[0] != 112 or img.shape[1] != 112:
+                            if cv2 is not None:
+                                img = cv2.resize(img, (112, 112), interpolation=cv2.INTER_LINEAR)
+                        loaded_pairs.append((cp, img))
                 except Exception:
                     continue
+            if loaded_pairs:
+                if hasattr(embedder, "compute_embeddings_batch"):
+                    embs_b = embedder.compute_embeddings_batch([im for _, im in loaded_pairs])
+                else:
+                    embs_b = [embedder.compute_embedding(im) for _, im in loaded_pairs]
+                for (cp, _im), emb_v in zip(loaded_pairs, embs_b):
+                    if emb_v is not None:
+                        emb_by_path[os.path.normpath(cp)] = emb_v
+
+        t_dim = int(np.asarray(target_emb).reshape(-1).shape[0])
+        ranked = []
+        for rec in snap_recs:
+            uid = rec["id"]
+            gal_sims = [float(np.dot(target_emb, v)) for v in rec["gallery"] if np.asarray(v).reshape(-1).shape[0] == t_dim]
+            gal_sim = max(gal_sims) if gal_sims else -1.0
+
+            crop_sim = -1.0
+            matched_crop = ""
+            for cp in rec_cands.get(uid) or []:
+                c_emb = emb_by_path.get(os.path.normpath(cp))
+                if c_emb is not None and np.asarray(c_emb).reshape(-1).shape[0] == t_dim:
+                    s_val = float(np.dot(target_emb, c_emb))
+                    if s_val > crop_sim:
+                        crop_sim = s_val
+                        matched_crop = cp
 
             eff_sim = max(gal_sim, crop_sim)
             ranked.append({
@@ -1344,7 +1465,7 @@ class _BaseFaceDB:
                 "gallery_sim": gal_sim,
                 "crop_sim": crop_sim if crop_sim >= 0.0 else None,
                 "passes_threshold": eff_sim >= float(min_similarity),
-                "thumb_path": tp,
+                "thumb_path": rec["thumb_path"],
                 "matched_crop": matched_crop,
             })
 
@@ -1409,6 +1530,8 @@ class _BaseFaceDB:
                 person_crops_map=person_crops_map,
                 min_similarity=min_similarity,
                 max_candidates=1,
+                precomputed_emb=wrong_emb,
+                precomputed_sh=calc_sh,
             )
             if scan.get("ok") and scan.get("best_candidate"):
                 target_uid = scan["best_candidate"]["id"]
@@ -1782,7 +1905,7 @@ class FaceRecognizer(_BaseFaceDB):
                     if db_dirty:
                         mean_v = np.mean(rec["gallery"], axis=0)
                         rec["vector"] = mean_v / (np.linalg.norm(mean_v) + 1e-10)
-                        self._save_all_database_locked()
+                        self._save_all_database_locked(async_write=True)
                         self._last_template_save_ts[rec["id"]] = now
 
                 return rec["id"], rec["name"], sim_tag, rec.get("ignore", False)
@@ -1800,8 +1923,10 @@ class FaceRecognizer(_BaseFaceDB):
                 "gallery": [norm_emb],
             }
             self.known_templates.append(new_record)
-            self._save_thumb_if_needed(new_id, crop_img, overwrite=True)
-            self._save_all_database_locked()
+            crop_thumb_copy = crop_img.copy() if (crop_img is not None and getattr(crop_img, "size", 0) > 0) else None
+            if crop_thumb_copy is not None:
+                submit_io(self._save_thumb_if_needed, new_id, crop_thumb_copy, True)
+            self._save_all_database_locked(async_write=True)
             self._last_template_save_ts[new_id] = now
 
             print(f"[FaceEngine] Зареєстровано нове обличчя: {new_name} ({new_id}) [IGNORE=FALSE]")
@@ -1813,6 +1938,7 @@ class FallbackFaceDB(_BaseFaceDB):
     def __init__(self, db_path: str, base_dir: str = "", allow_disk_write: bool = True):
         super().__init__(db_file_path=db_path, allow_disk_write=allow_disk_write)
         self.base_dir = os.path.abspath(base_dir) if base_dir else ""
+        self._embedder_lock = threading.Lock()
         self._lazy_embedder = None
         self._lazy_tried = False
         with self._db_lock:
@@ -1820,7 +1946,8 @@ class FallbackFaceDB(_BaseFaceDB):
 
     def set_allow_disk_write(self, allow: bool):
         super().set_allow_disk_write(allow)
-        emb = self._lazy_embedder
+        with self._embedder_lock:
+            emb = self._lazy_embedder
         if emb is not None and emb is not self:
             emb.set_allow_disk_write(allow)
 
@@ -1836,26 +1963,27 @@ class FallbackFaceDB(_BaseFaceDB):
             self._load_database_locked()
 
     def _get_embedder(self):
-        if self._lazy_embedder is not None:
-            return self._lazy_embedder
-        if self._lazy_tried:
-            return None
-        self._lazy_tried = True
-        _ensure_deps()
-        if ort is None or (cv2 is None and _PILImage is None) or not self.base_dir:
-            return None
-        rec_path = _find_model_file(self.base_dir, RECOGNIZER_CANDIDATES)
-        if not rec_path:
-            return None
-        try:
-            self._lazy_embedder = FaceRecognizer(
-                rec_path,
-                self.db_path,
-                allow_disk_write=getattr(self, "allow_disk_write", True),
-            )
-            return self._lazy_embedder
-        except Exception:
-            return None
+        with self._embedder_lock:
+            if self._lazy_embedder is not None:
+                return self._lazy_embedder
+            if self._lazy_tried:
+                return None
+            self._lazy_tried = True
+            _ensure_deps()
+            if ort is None or (cv2 is None and _PILImage is None) or not self.base_dir:
+                return None
+            rec_path = _find_model_file(self.base_dir, RECOGNIZER_CANDIDATES)
+            if not rec_path:
+                return None
+            try:
+                self._lazy_embedder = FaceRecognizer(
+                    rec_path,
+                    self.db_path,
+                    allow_disk_write=getattr(self, "allow_disk_write", True),
+                )
+                return self._lazy_embedder
+            except Exception:
+                return None
 
 
 class FaceTrack:
@@ -1984,6 +2112,8 @@ class FaceEngine:
         self.track_timeout = 2.0
         self.recently_saved = {}
         self._last_full_scrfd_ts = 0.0
+        self._queued_face_paths = set()
+        self._written_full_paths = set()
 
     def _reload_params(self):
         self.allow_disk_write = _parse_allow_disk_write(self.config)
@@ -1995,7 +2125,7 @@ class FaceEngine:
         if raw_sleep is not None and str(raw_sleep).strip() != "":
             self.face_sleep_time = max(0.0, float(raw_sleep))
         else:
-            self.face_sleep_time = max(0.0, float(self.config.get("plates_sleep_time_after_save", 5.0)) * 2.0)
+            self.face_sleep_time = 10.0
 
         raw_extend = self.config.get("faces_cooldown_extend_on_seen", self.config.get("cooldown_extend_on_seen", True))
         if isinstance(raw_extend, str):
@@ -2180,8 +2310,9 @@ class FaceEngine:
                 embs = self.recognizer.compute_embeddings_batch(crops)
             else:
                 embs = [self.recognizer.compute_embedding(c) for c in crops]
-            for (t, c), emb in zip(needed, embs):
-                t.set_cached_embedding(c, emb)
+            with self._state_lock:
+                for (t, c), emb in zip(needed, embs):
+                    t.set_cached_embedding(c, emb)
 
         with self._state_lock:
             return self._finalize_tracks_locked(preview_tracks, save_tracks)
@@ -2285,14 +2416,25 @@ class FaceEngine:
         face_filename = f"{time_prefix}_face_{safe_name}_{safe_tag}.jpg"
         full_filename = f"{time_prefix}_full.jpg"
         face_path = os.path.join(day_dir, face_filename)
-        if os.path.exists(face_path):
+        if len(self._queued_face_paths) > 512:
+            self._queued_face_paths.clear()
+        if len(self._written_full_paths) > 512:
+            self._written_full_paths.clear()
+        if os.path.exists(face_path) or face_path in self._queued_face_paths:
             c_idx = 2
-            while os.path.exists(os.path.join(day_dir, f"{time_prefix}_face_{safe_name}_{safe_tag}_{c_idx}.jpg")):
+            while (
+                os.path.exists(os.path.join(day_dir, f"{time_prefix}_face_{safe_name}_{safe_tag}_{c_idx}.jpg"))
+                or os.path.join(day_dir, f"{time_prefix}_face_{safe_name}_{safe_tag}_{c_idx}.jpg") in self._queued_face_paths
+            ):
                 c_idx += 1
             face_filename = f"{time_prefix}_face_{safe_name}_{safe_tag}_{c_idx}.jpg"
             face_path = os.path.join(day_dir, face_filename)
+        self._queued_face_paths.add(face_path)
         full_path = os.path.join(day_dir, full_filename)
         meta_path = _sidecar_path_for_crop(face_path)
+        should_write_full = (track.best_frame is not None) and (full_path not in self._written_full_paths) and (not os.path.exists(full_path))
+        if should_write_full:
+            self._written_full_paths.add(full_path)
 
         meta_obj = {
             "person_uuid": str(u_id),
@@ -2307,7 +2449,7 @@ class FaceEngine:
         }
 
         crop_copy = track.best_face_img.copy() if track.best_face_img is not None else None
-        full_copy = track.best_frame
+        full_copy = track.best_frame if should_write_full else None
         cb = self.on_saved_callback
 
         def _persist_event():
@@ -2358,6 +2500,8 @@ def _create_shared_resources(base_dir: str, providers: list, ai_threads: int, ap
         intra_op_threads=ai_threads,
         allow_disk_write=allow_write,
     )
+    with _FALLBACK_DB_LOCK:
+        _FALLBACK_DB_CACHE.clear()
     return {
         "detector": det,
         "recognizer": rec,
@@ -2437,12 +2581,13 @@ def _update_engine_config(engine, flat_cfg, source=None, shared_resources=None, 
     if engine is None:
         return
     if isinstance(shared_resources, dict):
-        if shared_resources.get("detector") is not None:
-            engine.detector = shared_resources["detector"]
-        if shared_resources.get("recognizer") is not None:
-            engine.recognizer = shared_resources["recognizer"]
-        if shared_resources.get("db_path"):
-            engine.db_file = shared_resources["db_path"]
+        with engine._state_lock:
+            if shared_resources.get("detector") is not None:
+                engine.detector = shared_resources["detector"]
+            if shared_resources.get("recognizer") is not None:
+                engine.recognizer = shared_resources["recognizer"]
+            if shared_resources.get("db_path"):
+                engine.db_file = shared_resources["db_path"]
     eff_cfg = _merge_runtime_write_cfg(flat_cfg, app_context)
     if engine.recognizer is not None and hasattr(engine.recognizer, "set_allow_disk_write"):
         engine.recognizer.set_allow_disk_write(_parse_allow_disk_write(eff_cfg))
@@ -2501,14 +2646,14 @@ def _process_batch_and_pack(items: list, shared_resources=None) -> list:
         if needed:
             rec = eng.recognizer
             grp = rec_groups.setdefault(id(rec), {"rec": rec, "pairs": []})
-            grp["pairs"].extend(needed)
+            grp["pairs"].extend((eng, t, c) for (t, c) in needed)
 
     for grp in rec_groups.values():
         rec = grp["rec"]
         pairs = grp["pairs"]
         uniq_crops = []
         seen_cid = set()
-        for _t, c in pairs:
+        for _eng, _t, c in pairs:
             cid = id(c)
             if cid not in seen_cid:
                 seen_cid.add(cid)
@@ -2518,10 +2663,11 @@ def _process_batch_and_pack(items: list, shared_resources=None) -> list:
         else:
             embs = [rec.compute_embedding(c) for c in uniq_crops]
         emb_by_cid = {id(c): emb for c, emb in zip(uniq_crops, embs)}
-        for t, c in pairs:
+        for eng, t, c in pairs:
             emb = emb_by_cid.get(id(c))
             if emb is not None:
-                t.set_cached_embedding(c, emb)
+                with eng._state_lock:
+                    t.set_cached_embedding(c, emb)
 
     for idx, (preview_tracks, save_tracks) in per_item_tasks.items():
         eng = items[idx]["engine"]

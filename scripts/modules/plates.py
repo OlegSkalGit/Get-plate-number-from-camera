@@ -4,6 +4,7 @@ import sys
 import json
 import time
 import math
+import shutil
 import inspect
 import importlib
 import threading
@@ -74,7 +75,7 @@ def _expand_cuda_provider(req_providers: list) -> list:
 
 
 def refresh_capabilities():
-    global cv2, DefaultOCR
+    global cv2, DefaultOCR, OcrResult
     importlib.invalidate_caches()
     for mod_name in ("cv2", "fast_alpr", "fast_alpr.default_ocr", "fast_plate_ocr", "onnxruntime"):
         try:
@@ -418,8 +419,6 @@ class PlateTrack:
     def release_frames(self):
         self.keep_full_frame = False
         self.best_frame = None
-        for cand in self.best_candidates_by_text.values():
-            cand["frame"] = None
 
     def append_record(self, bbox, plate_img, frame, text, conf, sharpness, score, frame_ts=None, seen_ts=None):
         self.frames_tracked += 1
@@ -448,9 +447,10 @@ class PlateTrack:
                         self.best_candidates_by_text.pop(worst_key, None)
                     else:
                         return
+                # Зберігаємо лише легкий кроп номера (~10 КБ), а повний кадр тримаємо в єдиному self.best_frame
+                # (запобігає утриманню 10+ нестиснених 1080p/4K кадрів у RAM на кожен трек)
                 self.best_candidates_by_text[text] = {
                     "plate_img": plate_img,
-                    "frame": frame if self.keep_full_frame else None,
                     "frame_ts": float(ev_ts),
                     "text": text,
                     "conf": conf,
@@ -493,7 +493,7 @@ class PlateTrack:
             best_item = self.best_candidates_by_text[target_text]
             return {
                 "plate_img": best_item["plate_img"],
-                "frame": best_item["frame"],
+                "frame": best_item.get("frame") if best_item.get("frame") is not None else self.best_frame,
                 "sharpness": best_item["sharpness"],
                 "conf": best_item["conf"],
                 "frame_ts": float(best_item.get("frame_ts") or getattr(self, "best_frame_ts", 0.0) or 0.0),
@@ -507,7 +507,7 @@ class PlateTrack:
         best_item = max(matching, key=lambda x: x["sharpness"])
         return {
             "plate_img": best_item["plate_img"],
-            "frame": best_item["frame"],
+            "frame": best_item.get("frame") if best_item.get("frame") is not None else self.best_frame,
             "sharpness": best_item["sharpness"],
             "conf": best_item["conf"],
             "frame_ts": float(best_item.get("frame_ts") or getattr(self, "best_frame_ts", 0.0) or 0.0),
@@ -1106,28 +1106,35 @@ class _BasePlateDB:
             return
         db_dir = os.path.dirname(os.path.abspath(self.db_path))
         os.makedirs(db_dir, exist_ok=True)
-        tmp_path = f"{self.db_path}.tmp"
+        tmp_path = f"{self.db_path}.{os.getpid()}.{threading.get_ident()}.tmp"
         bak_path = f"{self.db_path}.bak"
         payload = {
             "version": 1,
             "plates": {k: self._meta_by_plate[k] for k in sorted(self._meta_by_plate.keys())},
         }
-        with open(tmp_path, "w", encoding="utf-8", newline="\n") as f:
-            json.dump(payload, f, ensure_ascii=False, indent=2)
-            f.flush()
+        try:
+            with open(tmp_path, "w", encoding="utf-8", newline="\n") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except Exception:
+                    pass
+            # Копіюємо (не видаляємо!) живий файл у .bak перед атомарною заміною, щоб читачі не бачили вікно відсутності файлу
+            if os.path.exists(self.db_path):
+                try:
+                    shutil.copy2(self.db_path, bak_path)
+                except Exception:
+                    pass
+            os.replace(tmp_path, self.db_path)
+            self._db_sig = self._file_sig(self.db_path)
+        except Exception:
             try:
-                os.fsync(f.fileno())
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
             except Exception:
                 pass
-        if os.path.exists(self.db_path):
-            try:
-                if os.path.exists(bak_path):
-                    os.remove(bak_path)
-                os.replace(self.db_path, bak_path)
-            except Exception:
-                pass
-        os.replace(tmp_path, self.db_path)
-        self._db_sig = self._file_sig(self.db_path)
+            raise
 
     def list_records(self) -> list:
         with self._db_lock:
@@ -1227,6 +1234,14 @@ class _BasePlateDB:
             meta_by_plate = {k: dict(v) for k, v in self._meta_by_plate.items()}
 
         events_by_plate = {}
+        arch_idx = None
+        try:
+            from scripts.core.archive_index import get_archive_index
+            arch_root_cand = os.path.dirname(os.path.dirname(os.path.abspath(self.db_path)))
+            if arch_root_cand and os.path.isdir(arch_root_cand):
+                arch_idx = get_archive_index(arch_root_cand, read_only=not getattr(self, "allow_disk_write", True))
+        except Exception:
+            arch_idx = None
 
         for cam in (cameras_info or []):
             cam_uid = str(cam.get("uuid") or "")
@@ -1237,11 +1252,23 @@ class _BasePlateDB:
                 continue
 
             for root_dir, _, files in os.walk(plates_dir):
-                if "_staging" in root_dir:
-                    continue
-                files_set = set(files)
                 rel_dir = os.path.relpath(root_dir, plates_dir)
+                rel_parts = [p.lower() for p in rel_dir.split(os.sep) if p and p != "."]
+                if "_staging" in rel_parts:
+                    continue
                 day_key = rel_dir if rel_dir != "." else ""
+
+                cached_rows = arch_idx.get_cached_dir("plates", root_dir) if arch_idx is not None else None
+                if cached_rows is not None:
+                    for row in cached_rows:
+                        ev = dict(row)
+                        ev["camera_uuid"] = cam_uid
+                        ev["camera_name"] = cam_name
+                        events_by_plate.setdefault(ev["plate"], []).append(ev)
+                    continue
+
+                dir_rows = []
+                files_set = set(files)
                 for fname in files:
                     lower = fname.lower()
                     if not lower.endswith((".jpg", ".jpeg", ".png")):
@@ -1283,7 +1310,11 @@ class _BasePlateDB:
                         "debug_path": debug_path,
                         "filename": fname,
                     }
+                    dir_rows.append(ev)
                     events_by_plate.setdefault(plate_key, []).append(ev)
+
+                if arch_idx is not None:
+                    arch_idx.put_cached_dir("plates", root_dir, dir_rows)
 
         all_keys = sorted(set(meta_by_plate.keys()) | set(events_by_plate.keys()))
         plate_records = []
@@ -1635,6 +1666,8 @@ class PlateEngine:
         self.next_track_id = 1
         self.track_timeout = 1.2
         self.recently_saved_plates = {}
+        self._queued_plate_paths = deque(maxlen=256)
+        self._written_full_paths = deque(maxlen=256)
 
     def _reload_params(self):
         self.allow_disk_write = _parse_allow_disk_write(self.config)
@@ -1709,6 +1742,9 @@ class PlateEngine:
         ev_ts = float(frame_ts) if (frame_ts is not None and float(frame_ts) > 0) else float(now)
         unmatched_detections = list(range(len(current_detections)))
 
+        frame_w = float(frame.shape[1]) if (frame is not None and hasattr(frame, "shape") and len(frame.shape) >= 2) else 1920.0
+        max_track_dist = max(140.0, frame_w * 0.14)
+
         with self._state_lock:
             for t_id, track in list(self.active_tracks.items()):
                 best_match_idx = -1
@@ -1719,7 +1755,7 @@ class PlateEngine:
                     iou = compute_iou(track.bbox, det["box"])
                     dist = box_centroid_dist(track.bbox, det["box"])
 
-                    if (iou >= 0.15 or dist < 220.0) and dist < min_distance:
+                    if (iou >= 0.15 or dist < max_track_dist) and dist < min_distance:
                         min_distance = dist
                         best_match_idx = idx
 
@@ -1889,18 +1925,26 @@ class PlateEngine:
         base_name = f"{time_prefix}_plate_{safe_plate}_{conf_pct}%"
         plate_filename = f"{base_name}.jpg"
         plate_path = os.path.join(day_dir, plate_filename)
-        if os.path.exists(plate_path):
+        if os.path.exists(plate_path) or plate_path in self._queued_plate_paths:
             c_idx = 2
-            while os.path.exists(os.path.join(day_dir, f"{base_name}_fix{c_idx}.jpg")):
+            while (
+                os.path.exists(os.path.join(day_dir, f"{base_name}_fix{c_idx}.jpg"))
+                or os.path.join(day_dir, f"{base_name}_fix{c_idx}.jpg") in self._queued_plate_paths
+            ):
                 c_idx += 1
             base_name = f"{base_name}_fix{c_idx}"
             plate_filename = f"{base_name}.jpg"
             plate_path = os.path.join(day_dir, plate_filename)
+        self._queued_plate_paths.append(plate_path)
+
         full_filename = f"{time_prefix}_full.jpg"
         debug_filename = f"{base_name}_debug.txt"
 
         full_path = os.path.join(day_dir, full_filename)
         debug_path = os.path.join(day_dir, debug_filename)
+        should_write_full = (best_frame is not None) and (full_path not in self._written_full_paths) and (not os.path.exists(full_path))
+        if should_write_full:
+            self._written_full_paths.append(full_path)
 
         debug_content = None
         if self.save_debug:
@@ -1928,7 +1972,7 @@ class PlateEngine:
                 )
 
         plate_copy = best_plate_img.copy() if best_plate_img is not None else None
-        full_copy = best_frame
+        full_copy = best_frame if should_write_full else None
         cb = self.on_saved_callback
 
         def _persist_plate():
@@ -1978,6 +2022,9 @@ def _create_shared_resources(base_dir: str, providers: list, ai_threads: int, ap
     det = ONNXDetector(det_path, providers=providers, intra_op_threads=ai_threads)
     ocr = ThreadSafePlateOCR(ocr_path, cfg_path, providers=providers, intra_op_threads=ai_threads)
     db = PlateDBAccessor(db_path, base_dir=base_dir, ocr=ocr, allow_disk_write=allow_write)
+    # Звільняємо резервні CPU OCR-сесії з кешу fallback DB, щоб уникнути дублювання ORT-сесій у пам'яті
+    with _FALLBACK_PLATE_DB_LOCK:
+        _FALLBACK_PLATE_DB_CACHE.clear()
     return {
         "detector": det,
         "ocr": ocr,
@@ -2055,12 +2102,13 @@ def _update_engine_config(engine, flat_cfg, source=None, shared_resources=None, 
     if engine is None:
         return
     if isinstance(shared_resources, dict):
-        if shared_resources.get("detector") is not None:
-            engine.detector = shared_resources["detector"]
-        if shared_resources.get("ocr") is not None:
-            engine.ocr = shared_resources["ocr"]
-        if shared_resources.get("db") is not None:
-            engine.plate_db = shared_resources["db"]
+        with engine._state_lock:
+            if shared_resources.get("detector") is not None:
+                engine.detector = shared_resources["detector"]
+            if shared_resources.get("ocr") is not None:
+                engine.ocr = shared_resources["ocr"]
+            if shared_resources.get("db") is not None:
+                engine.plate_db = shared_resources["db"]
     cfg_copy = _merge_runtime_write_cfg(flat_cfg, app_context)
     if getattr(engine, "plate_db", None) is not None and hasattr(engine.plate_db, "set_allow_disk_write"):
         engine.plate_db.set_allow_disk_write(_parse_allow_disk_write(cfg_copy))

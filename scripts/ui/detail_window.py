@@ -1,6 +1,9 @@
 import os
+import sys
 import time
 import copy
+import queue
+import threading
 import numpy as np
 from datetime import datetime
 import tkinter as tk
@@ -17,8 +20,11 @@ from scripts.core.module_registry import is_date_range_active
 from scripts.ui.helpers import (
     WindowGeometryTracker,
     clamp_window_geometry,
+    format_geometry_str,
     get_current_monitor_geometry,
     ensure_clam_theme,
+    update_photo_image,
+    read_image_bgr_unicode,
     update_scale_range_and_value,
     open_video_capture_for_playback,
     seek_video_capture,
@@ -65,6 +71,13 @@ class CameraDetailWindow:
         self._is_closing = False
         self._render_after_id = None
         self._refresh_debounce_id = None
+        self._search_debounce_id = None
+        self._slider_seek_after_id = None
+        self._slider_pending_idx = None
+        self._ui_queue = queue.SimpleQueue()
+        self._ui_poll_after_id = None
+        self._refresh_scan_seq = 0
+        self._last_saved_roi_geom = None
         self._hide_timer = None
         self.panel_visible = True
         self._wheel_zone = None
@@ -181,7 +194,11 @@ class CameraDetailWindow:
         )
         self.win.geom_tracker = self.geom_tracker
         self._sync_fullscreen_btn_icon()
-        self.win.bind("<Configure>", lambda e: self._sync_fullscreen_btn_icon(), add="+")
+        self.win.bind(
+            "<Configure>",
+            lambda e: self._sync_fullscreen_btn_icon() if e.widget is self.win else None,
+            add="+",
+        )
 
         # Повідомляємо CameraUnit, що основний потік потрібен для живого перегляду
         if self.camera_unit is not None:
@@ -193,11 +210,8 @@ class CameraDetailWindow:
         self.win.bind(EVT_BTN5, self._route_mousewheel)
 
         self._sync_module_buttons()
-        if self._is_operator_mode():
-            self._cancel_hide_timer()
-            self._hide_panel()
-        else:
-            self._schedule_hide(5000)
+        self._schedule_hide(5000)
+        self._drain_ui_queue()
         self._render_tick()
 
     # ------------------------------------------------------------------
@@ -251,10 +265,42 @@ class CameraDetailWindow:
         d = os.path.join(self.archive_dir, mod_name)
         if not os.path.isdir(d):
             return False
-        for _, _, files in os.walk(d):
-            if files:
-                return True
+        stack = [d]
+        while stack:
+            cur = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    for ent in it:
+                        try:
+                            if ent.is_dir(follow_symlinks=False):
+                                if ent.name != "_staging":
+                                    stack.append(ent.path)
+                            elif ent.is_file(follow_symlinks=False):
+                                return True
+                        except OSError:
+                            continue
+            except OSError:
+                continue
         return False
+
+    def _drain_ui_queue(self):
+        if self._is_closing:
+            return
+        processed = 0
+        while processed < 24:
+            try:
+                fn, args = self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            processed += 1
+            if self._is_closing:
+                return
+            try:
+                fn(*args)
+            except Exception as e:
+                print(f"[DetailWindow ui_queue error]: {e}")
+        if not self._is_closing:
+            self._ui_poll_after_id = self.win.after(40, self._drain_ui_queue)
 
     def focus(self):
         try:
@@ -280,9 +326,6 @@ class CameraDetailWindow:
             self.win.title(tr("ui.detail.window_title", "{name} — Detail View", name=name))
             self.cam_title_lbl.configure(text=f"📹 {name}")
             self._sync_module_buttons()
-            if self._is_operator_mode():
-                self._cancel_hide_timer()
-                self._hide_panel()
             if self.sidebar_visible and self.sidebar_mode:
                 arch = self._get_archive_spec(self.sidebar_mode)
                 self.side_header_lbl.configure(
@@ -357,9 +400,6 @@ class CameraDetailWindow:
                 self.sidebar_mode = self._pick_default_sidebar_mode()
 
             self._sync_module_buttons()
-            if self._is_operator_mode():
-                self._cancel_hide_timer()
-                self._hide_panel()
             if self.sidebar_visible and self.sidebar_mode:
                 arch = self._get_archive_spec(self.sidebar_mode)
                 self.side_header_lbl.configure(
@@ -445,7 +485,7 @@ class CameraDetailWindow:
 
         tk.Label(self.search_frame, text="🔍", fg="#888899", bg="#22222c", font=("Segoe UI", 9)).pack(side=tk.LEFT, padx=(2, 4))
         self.search_var = tk.StringVar()
-        self.search_var.trace_add("write", lambda *args: self._apply_search_and_sort())
+        self.search_var.trace_add("write", lambda *args: self._schedule_search_apply())
         self.search_entry = tk.Entry(
             self.search_frame, textvariable=self.search_var,
             bg="#14141a", fg="#ffffff", insertbackground="white", bd=1, relief=tk.FLAT, font=("Segoe UI", 9)
@@ -770,11 +810,15 @@ class CameraDetailWindow:
 
     def _toggle_fullscreen_window(self):
         try:
-            st = str(self.win.state()).lower()
-            if st == "zoomed":
-                self.win.state("normal")
+            if sys.platform == "win32":
+                st = str(self.win.state()).lower()
+                if st == "zoomed":
+                    self.win.state("normal")
+                else:
+                    self.win.state("zoomed")
             else:
-                self.win.state("zoomed")
+                cur = bool(self.win.attributes("-zoomed"))
+                self.win.attributes("-zoomed", not cur)
             self._sync_fullscreen_btn_icon()
         except Exception:
             pass
@@ -856,22 +900,20 @@ class CameraDetailWindow:
             self._hide_timer = None
 
     def _show_panel(self):
-        if self._is_operator_mode():
-            return
         if not self.panel_visible:
             self.ctrl_frame.pack(fill=tk.X, side=tk.TOP, before=self.main_body)
             self.panel_visible = True
 
     def _hide_panel(self):
         self._hide_timer = None
-        if self.sidebar_visible and not self._is_operator_mode():
+        if self.sidebar_visible:
             return
         if self.panel_visible:
             self.ctrl_frame.pack_forget()
             self.panel_visible = False
 
     def _on_mouse_motion(self, event):
-        if self._is_closing or self._is_operator_mode():
+        if self._is_closing:
             return
         try:
             top_y = self.win.winfo_rooty()
@@ -966,6 +1008,7 @@ class CameraDetailWindow:
         except Exception:
             pass
 
+        t0 = time.perf_counter()
         detail_fps = max(5.0, min(60.0, float(self.hw_cfg.get("display_detail_fps", 25.0))))
         interval_ms = max(16, int(round(1000.0 / detail_fps)))
 
@@ -997,7 +1040,9 @@ class CameraDetailWindow:
             print(f"[DetailWindow render error]: {e}")
 
         if not self._is_closing:
-            self._render_after_id = self.win.after(interval_ms, self._render_tick)
+            dt_ms = int((time.perf_counter() - t0) * 1000.0)
+            delay_ms = max(12, interval_ms - dt_ms)
+            self._render_after_id = self.win.after(delay_ms, self._render_tick)
 
     def _draw_overlays_and_present(
         self,
@@ -1102,9 +1147,16 @@ class CameraDetailWindow:
             rgb = view_frame[:, :, ::-1] if view_frame.ndim == 3 and view_frame.shape[2] >= 3 else view_frame
             pil_img = Image.fromarray(rgb).resize((new_w, new_h), Image.Resampling.BILINEAR)
 
-        self.img_main_tk = ImageTk.PhotoImage(image=pil_img)
+        prev_main_tk = self.img_main_tk
+        self.img_main_tk = update_photo_image(prev_main_tk, pil_img)
         off_x = max(0, (can_w - new_w) // 2)
         off_y = max(0, (can_h - new_h) // 2)
+        geom_changed = (
+            off_x != self._main_img_off_x
+            or off_y != self._main_img_off_y
+            or new_w != self._main_disp_w
+            or new_h != self._main_disp_h
+        )
         self._main_disp_w = new_w
         self._main_disp_h = new_h
         self._main_img_off_x = off_x
@@ -1118,8 +1170,10 @@ class CameraDetailWindow:
                 off_x, off_y, anchor=tk.NW, image=self.img_main_tk, tags="live_img"
             )
         else:
-            self.main_video_canvas.coords(self._main_img_id, off_x, off_y)
-            self.main_video_canvas.itemconfigure(self._main_img_id, image=self.img_main_tk)
+            if geom_changed:
+                self.main_video_canvas.coords(self._main_img_id, off_x, off_y)
+            if self.img_main_tk is not prev_main_tk:
+                self.main_video_canvas.itemconfigure(self._main_img_id, image=self.img_main_tk)
 
         if crop_norm is not None:
             self._draw_live_crop_badge()
@@ -1453,16 +1507,20 @@ class CameraDetailWindow:
             pass
 
     def _save_roi_geometry_to_config(self):
+        payload = {
+            "left": int(self.roi_user_left),
+            "top": int(self.roi_user_top),
+            "width": int(self.roi_user_width),
+            "height": int(self.roi_user_height),
+            "maximized": bool(self.roi_maximized),
+        }
+        if payload == self._last_saved_roi_geom:
+            return
+        self._last_saved_roi_geom = dict(payload)
         self.cfg_mgr.set_camera_window_geometry(
             self.cam_uuid,
             "roi_window",
-            {
-                "left": int(self.roi_user_left),
-                "top": int(self.roi_user_top),
-                "width": int(self.roi_user_width),
-                "height": int(self.roi_user_height),
-                "maximized": bool(self.roi_maximized),
-            },
+            payload,
         )
 
     def _clamp_roi_to_virtual_screen(self):
@@ -1493,7 +1551,7 @@ class CameraDetailWindow:
             self.roi_drag_moved_win = True
         self.roi_user_left = int(self._orig_left + dx)
         self.roi_user_top = int(self._orig_top + dy)
-        self.roi_panel.geometry(f"{self.roi_user_width}x{self.roi_user_height}+{self.roi_user_left}+{self.roi_user_top}")
+        self.roi_panel.geometry(format_geometry_str(self.roi_user_left, self.roi_user_top, self.roi_user_width, self.roi_user_height))
 
     def _on_roi_drag_release(self, event):
         if self.roi_maximized:
@@ -1520,7 +1578,7 @@ class CameraDetailWindow:
             self.roi_resize_moved = True
         self.roi_user_width = max(260, self._orig_w + dx)
         self.roi_user_height = max(180, self._orig_h + dy)
-        self.roi_panel.geometry(f"{self.roi_user_width}x{self.roi_user_height}+{self.roi_user_left}+{self.roi_user_top}")
+        self.roi_panel.geometry(format_geometry_str(self.roi_user_left, self.roi_user_top, self.roi_user_width, self.roi_user_height))
         self._render_current_roi_view()
 
     def _on_roi_resize_release(self, event):
@@ -1810,61 +1868,101 @@ class CameraDetailWindow:
         self._sync_sort_button_text()
         self._apply_search_and_sort()
 
+    def _schedule_search_apply(self):
+        if self._is_closing:
+            return
+        if self._search_debounce_id is not None:
+            try:
+                self.win.after_cancel(self._search_debounce_id)
+            except Exception:
+                pass
+            self._search_debounce_id = None
+        self._search_debounce_id = self.win.after(180, self._run_debounced_search)
+
+    def _run_debounced_search(self):
+        self._search_debounce_id = None
+        if not self._is_closing:
+            self._apply_search_and_sort()
+
     def refresh_saved_list(self):
-        self.raw_records.clear()
-        if not self.sidebar_mode:
+        self._refresh_scan_seq += 1
+        scan_seq = self._refresh_scan_seq
+        mode = self.sidebar_mode
+        if not mode:
+            self.raw_records.clear()
             self._apply_search_and_sort()
             return
-        target_dir = os.path.join(self.archive_dir, self.sidebar_mode)
+        target_dir = os.path.join(self.archive_dir, mode)
         if not target_dir or not os.path.exists(target_dir):
+            self.raw_records.clear()
             self._apply_search_and_sort()
             return
 
-        arch = self._get_archive_spec(self.sidebar_mode)
+        arch = self._get_archive_spec(mode)
         rtype = str(arch.get("record_type") or "single_image")
         default_exts = (".mp4", ".avi", ".mkv") if rtype == "video" else (".jpg", ".jpeg", ".png")
         exts = tuple(str(e).lower() for e in (arch.get("extensions") or default_exts))
         parse_fn = arch.get("parse_record")
+        cam_unit = self.camera_unit
 
-        for root_dir, _, files in os.walk(target_dir):
-            if "_staging" in root_dir:
-                continue
-            for fname in files:
-                if not fname.lower().endswith(exts):
-                    continue
-                fpath = os.path.join(root_dir, fname)
-                if self.camera_unit and self.camera_unit.is_archive_file_busy(self.sidebar_mode, fpath):
-                    continue
-
-                base_name, _ = os.path.splitext(fname)
-                rel_dir = os.path.relpath(root_dir, target_dir)
-                try:
-                    mtime = os.path.getmtime(fpath)
-                except Exception:
-                    continue
-
-                day_key = rel_dir if rel_dir != "." else datetime.fromtimestamp(mtime).strftime("%Y-%m-%d")
-
-                parsed = None
-                if callable(parse_fn):
-                    try:
-                        parsed = parse_fn(fpath, base_name, root_dir, rel_dir)
-                    except Exception:
-                        parsed = None
-                    if parsed is None:
+        def _worker():
+            records = []
+            try:
+                for root_dir, dirs, files in os.walk(target_dir):
+                    dirs[:] = [d for d in dirs if d != "_staging"]
+                    if "_staging" in os.path.normpath(root_dir).split(os.sep):
                         continue
-                else:
-                    parsed = {"time": "--:--:--", "name": base_name}
+                    if self._is_closing or scan_seq != self._refresh_scan_seq:
+                        return
+                    for fname in files:
+                        if not fname.lower().endswith(exts):
+                            continue
+                        fpath = os.path.join(root_dir, fname)
+                        if cam_unit and cam_unit.is_archive_file_busy(mode, fpath):
+                            continue
 
-                self.raw_records.append({
-                    "day": day_key,
-                    "time": str(parsed.get("time") or "--:--:--"),
-                    "name": str(parsed.get("name") or base_name),
-                    "fpath": fpath,
-                    "mtime": mtime,
-                })
+                        base_name, _ = os.path.splitext(fname)
+                        rel_dir = os.path.relpath(root_dir, target_dir)
+                        try:
+                            mtime = os.path.getmtime(fpath)
+                        except Exception:
+                            continue
 
-        self._apply_search_and_sort()
+                        day_key = rel_dir if rel_dir != "." else datetime.fromtimestamp(mtime).strftime("%Y-%m-%d")
+
+                        parsed = None
+                        if callable(parse_fn):
+                            try:
+                                parsed = parse_fn(fpath, base_name, root_dir, rel_dir)
+                            except Exception:
+                                parsed = None
+                            if parsed is None:
+                                continue
+                        else:
+                            parsed = {"time": "--:--:--", "name": base_name}
+
+                        records.append({
+                            "day": day_key,
+                            "time": str(parsed.get("time") or "--:--:--"),
+                            "name": str(parsed.get("name") or base_name),
+                            "fpath": fpath,
+                            "mtime": mtime,
+                        })
+            except Exception as e:
+                print(f"[DetailWindow archive scan error]: {e}")
+
+            def _apply():
+                if self._is_closing or scan_seq != self._refresh_scan_seq or mode != self.sidebar_mode:
+                    return
+                self.raw_records = records
+                self._apply_search_and_sort()
+
+            try:
+                self._ui_queue.put((_apply, ()))
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _apply_search_and_sort(self):
         prev_day_nodes = self.items_tree.get_children()
@@ -2059,7 +2157,8 @@ class CameraDetailWindow:
                 rgb = cv_img[:, :, ::-1] if cv_img.ndim == 3 and cv_img.shape[2] >= 3 else cv_img
                 pil_img = Image.fromarray(rgb).resize((disp_w, disp_h), Image.Resampling.BILINEAR)
 
-            self.screen_photo_tk = ImageTk.PhotoImage(pil_img)
+            prev_screen_tk = self.screen_photo_tk
+            self.screen_photo_tk = update_photo_image(prev_screen_tk, pil_img)
 
             slot_changed = (slot_w != self.canvas_slot_w) or (disp_h != self.canvas_slot_h)
             img_geom_changed = (
@@ -2091,7 +2190,8 @@ class CameraDetailWindow:
             else:
                 if img_geom_changed:
                     self.screen_canvas.coords(self.screen_canvas_img_id, off_x, off_y)
-                self.screen_canvas.itemconfig(self.screen_canvas_img_id, image=self.screen_photo_tk)
+                if self.screen_photo_tk is not prev_screen_tk:
+                    self.screen_canvas.itemconfig(self.screen_canvas_img_id, image=self.screen_photo_tk)
 
             if keep_roi and self.current_roi_coords is not None:
                 if self.drag_start_x is None:
@@ -2118,13 +2218,7 @@ class CameraDetailWindow:
                 self._render_current_roi_view()
             return
         try:
-            if cv2 is not None:
-                cv_img = cv2.imread(screen_path)
-            else:
-                with Image.open(screen_path) as pim:
-                    pim.load()
-                    rgb_arr = np.asarray(pim.convert("RGB"))
-                    cv_img = rgb_arr[:, :, ::-1].copy()
+            cv_img = read_image_bgr_unicode(cv2, screen_path)
 
             if cv_img is None:
                 self._set_screen_canvas_placeholder_key("ui.detail.ph.screen_read_err", "[Error reading screenshot]", color="#ff5555")
@@ -2245,8 +2339,18 @@ class CameraDetailWindow:
             keep = bool(self.current_roi_coords is not None and (self.roi_visible or self.roi_panel.winfo_ismapped()))
             self._display_cv_in_screen_canvas(frame, keep_roi=keep)
         else:
-            cap.release()
+            try:
+                cap.release()
+            except Exception:
+                pass
             self.arch_cap = None
+            self.arch_fpath = None
+            self.arch_total_frames = 0
+            self.arch_curr_frame_idx = 0
+            self._set_screen_canvas_placeholder_key("ui.detail.ph.video_open_err", "[Failed to open video]", color="#ff5555")
+            if self.roi_visible or self.roi_panel.winfo_ismapped():
+                self._sync_roi_controls_visibility()
+                self._render_current_roi_view()
             return
 
         self._update_arch_time_ui()
@@ -2353,6 +2457,22 @@ class CameraDetailWindow:
         except Exception:
             return
         if idx != self.arch_curr_frame_idx:
+            self._slider_pending_idx = idx
+            if self._slider_seek_after_id is not None:
+                try:
+                    self.win.after_cancel(self._slider_seek_after_id)
+                except Exception:
+                    pass
+                self._slider_seek_after_id = None
+            self._slider_seek_after_id = self.win.after(55, self._run_debounced_arch_seek)
+
+    def _run_debounced_arch_seek(self):
+        self._slider_seek_after_id = None
+        if self._is_closing or self.arch_cap is None:
+            return
+        idx = self._slider_pending_idx
+        self._slider_pending_idx = None
+        if idx is not None and idx != self.arch_curr_frame_idx:
             self._seek_archive_video(idx)
 
     def _cycle_arch_speed(self):
@@ -2503,10 +2623,10 @@ class CameraDetailWindow:
 
         if self.roi_maximized:
             mx, my, mw, mh = get_current_monitor_geometry(self.roi_panel)
-            self.roi_panel.geometry(f"{mw}x{mh}+{mx}+{my}")
+            self.roi_panel.geometry(format_geometry_str(mx, my, mw, mh))
         else:
             self._clamp_roi_to_virtual_screen()
-            self.roi_panel.geometry(f"{self.roi_user_width}x{self.roi_user_height}+{self.roi_user_left}+{self.roi_user_top}")
+            self.roi_panel.geometry(format_geometry_str(self.roi_user_left, self.roi_user_top, self.roi_user_width, self.roi_user_height))
 
         self.roi_panel.deiconify()
         self.roi_panel.lift()
@@ -2645,14 +2765,16 @@ class CameraDetailWindow:
             res_alg = Image.Resampling.LANCZOS if is_crop else Image.Resampling.BILINEAR
             pil_img = Image.fromarray(rgb).resize((disp_w, disp_h), res_alg)
 
-        self.roi_photo_tk = ImageTk.PhotoImage(pil_img)
+        prev_roi_tk = self.roi_photo_tk
+        self.roi_photo_tk = update_photo_image(prev_roi_tk, pil_img)
 
         self.roi_canvas.delete("placeholder")
         if self.roi_canvas_img_id is None or not self.roi_canvas.find_withtag("roi_img"):
             self.roi_canvas_img_id = self.roi_canvas.create_image(off_x, off_y, anchor=tk.NW, image=self.roi_photo_tk, tags="roi_img")
         else:
             self.roi_canvas.coords(self.roi_canvas_img_id, off_x, off_y)
-            self.roi_canvas.itemconfig(self.roi_canvas_img_id, image=self.roi_photo_tk)
+            if self.roi_photo_tk is not prev_roi_tk:
+                self.roi_canvas.itemconfig(self.roi_canvas_img_id, image=self.roi_photo_tk)
 
         self.roi_canvas.delete("roi_existing")
         if (not is_crop) and (self.current_roi_coords is not None) and (self.roi_canvas_drag_start_x is None):
@@ -2699,11 +2821,11 @@ class CameraDetailWindow:
         if not self.roi_maximized:
             mx, my, mw, mh = get_current_monitor_geometry(self.roi_panel)
             self.roi_maximized = True
-            self.roi_panel.geometry(f"{mw}x{mh}+{mx}+{my}")
+            self.roi_panel.geometry(format_geometry_str(mx, my, mw, mh))
         else:
             self.roi_maximized = False
             self._clamp_roi_to_virtual_screen()
-            self.roi_panel.geometry(f"{self.roi_user_width}x{self.roi_user_height}+{self.roi_user_left}+{self.roi_user_top}")
+            self.roi_panel.geometry(format_geometry_str(self.roi_user_left, self.roi_user_top, self.roi_user_width, self.roi_user_height))
 
         self.roi_panel.lift()
         self._sync_roi_controls_visibility()
@@ -2736,31 +2858,43 @@ class CameraDetailWindow:
         if self._is_closing:
             return
         self._is_closing = True
+        self._refresh_scan_seq += 1
         self._cancel_hide_timer()
-        if self._render_after_id is not None:
-            try:
-                self.win.after_cancel(self._render_after_id)
-            except Exception:
-                pass
-            self._render_after_id = None
-        if self._refresh_debounce_id is not None:
-            try:
-                self.win.after_cancel(self._refresh_debounce_id)
-            except Exception:
-                pass
-            self._refresh_debounce_id = None
-        if self._live_configure_after_id is not None:
-            try:
-                self.win.after_cancel(self._live_configure_after_id)
-            except Exception:
-                pass
-            self._live_configure_after_id = None
+        for attr in (
+            "_render_after_id",
+            "_refresh_debounce_id",
+            "_search_debounce_id",
+            "_slider_seek_after_id",
+            "_ui_poll_after_id",
+            "_live_configure_after_id",
+        ):
+            aid = getattr(self, attr, None)
+            if aid is not None:
+                try:
+                    self.win.after_cancel(aid)
+                except Exception:
+                    pass
+                setattr(self, attr, None)
 
         self._hide_roi_panel(clear_coords=False)
         self._stop_archive_player()
 
         if self.camera_unit is not None:
             self.camera_unit.remove_detail_subscriber()
+
+        # Звільняємо важкі посилання на кадри/буфери перед закриттям
+        self.img_main_tk = None
+        self.preview_photo_tk = None
+        self.screen_photo_tk = None
+        self.roi_photo_tk = None
+        self._live_last_raw_frame = None
+        self._live_last_overlay = {}
+        self._last_detail_snap = None
+        self.current_screen_img_cv = None
+        self.last_roi_crop_bgr = None
+        self.current_item_preview_pil = None
+        self.raw_records.clear()
+        self.tree_item_map.clear()
 
         try:
             self.geom_tracker.close()

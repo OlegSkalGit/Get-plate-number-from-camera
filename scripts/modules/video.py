@@ -345,8 +345,12 @@ class VideoEngine:
         self._active_seg_meta = None
         self._hw_fallback_triggered = False
         self._copy_restart_requested = False
+        self._mode_restart_needed = False
+        self._running_direct_copy = None
         self._ai_object_present = False
         self._pyav_recording = False
+        self._writer_gen = 0
+        self._staging_lock = threading.Lock()
 
         self._reload_params()
 
@@ -395,6 +399,8 @@ class VideoEngine:
 
     def update_config(self, config: dict, source=None):
         with self.lock:
+            old_direct = self.is_direct_copy_active()
+            old_src = self.source
             old_sig = (
                 self.codec, self.preset, self.crf, self.fps,
                 self.segment_duration_sec, self.keyframe_sec,
@@ -407,6 +413,7 @@ class VideoEngine:
             self._reload_params()
             if not self.allow_disk_write:
                 self.recording_allowed = False
+            new_direct = self.is_direct_copy_active()
             new_sig = (
                 self.codec, self.preset, self.crf, self.fps,
                 self.segment_duration_sec, self.keyframe_sec,
@@ -415,6 +422,8 @@ class VideoEngine:
             )
             if old_sig != new_sig and self.is_running:
                 self._copy_restart_requested = True
+            if (old_direct != new_direct) or (old_src != self.source):
+                self._mode_restart_needed = True
 
     def start(self):
         """Запуск фонового потоку запису відео."""
@@ -429,7 +438,7 @@ class VideoEngine:
                 old_thread = self.writer_thread
 
         if old_thread is not None:
-            old_thread.join(timeout=3.0)
+            old_thread.join(timeout=8.5)
 
         with self.lock:
             if not self.allow_disk_write:
@@ -438,22 +447,45 @@ class VideoEngine:
             if self.is_running:
                 return
             self.is_running = True
+            self._writer_gen += 1
+            my_gen = self._writer_gen
             self.latest_frame = None
             self.latest_frame_ts = 0.0
             self._hw_fallback_triggered = False
             self._copy_restart_requested = False
-            target_fn = self._direct_copy_loop if self.is_direct_copy_active() else self._writer_loop
-            self.writer_thread = threading.Thread(target=target_fn, daemon=True)
+            self._mode_restart_needed = False
+            self._running_direct_copy = self.is_direct_copy_active()
+            self.writer_thread = threading.Thread(target=self._run_dispatcher, args=(my_gen,), daemon=True)
             self.writer_thread.start()
+
+    def _run_dispatcher(self, my_gen: int):
+        """Зовнішній диспетчер режимів (замість взаємної рекурсії _direct_copy_loop <-> _writer_loop)."""
+        try:
+            while True:
+                with self.lock:
+                    if (not self.is_running) or (not self.allow_disk_write) or (self._writer_gen != my_gen):
+                        break
+                    use_copy = self.is_direct_copy_active()
+                    self._running_direct_copy = use_copy
+                if use_copy:
+                    self._direct_copy_loop(my_gen)
+                else:
+                    self._writer_loop(my_gen)
+        finally:
+            with self.lock:
+                if self._writer_gen == my_gen:
+                    self.is_running = False
+                    self._running_direct_copy = None
 
     def stop(self, wait: bool = True):
         """Зупинка запису та коректне закриття активного відеофрагмента."""
         with self.lock:
             self.is_running = False
+            self._writer_gen += 1
             w_thread = self.writer_thread
 
         if wait and w_thread is not None and w_thread.is_alive():
-            w_thread.join(timeout=6.0)
+            w_thread.join(timeout=8.5)
             with self.lock:
                 if self.writer_thread is w_thread:
                     self.writer_thread = None
@@ -465,14 +497,24 @@ class VideoEngine:
                 t.join(timeout=10.0)
 
     def restart_if_mode_changed(self):
-        """Перезапускає воркер при перемиканні між 'copy' і покадровим кодуванням."""
+        """Перезапускає воркер ЛИШЕ при реальній зміні режиму ('copy' <-> покадрове кодування) або джерела."""
         with self.lock:
             was_running = self.is_running
             allow_write = self.allow_disk_write
-        if was_running:
+            need_restart = bool(self._mode_restart_needed) or (
+                self._running_direct_copy is not None and self._running_direct_copy != self.is_direct_copy_active()
+            )
+            if need_restart:
+                self._mode_restart_needed = False
+        if was_running and need_restart:
             self.stop(wait=True)
             if allow_write:
                 self.start()
+
+    def set_ai_object_present(self, present: bool):
+        """Оновлює стан наявності об'єкта від AI (потрібно для record_only_with_objects у режимі copy)."""
+        with self.lock:
+            self._ai_object_present = bool(present)
 
     def push_frame(self, clean_frame: np.ndarray, allowed: bool = True, frame_ts: float = None, ai_object_present: bool = None):
         """Передача чистого кадру (без рамок детекції) у буфер запису."""
@@ -494,36 +536,56 @@ class VideoEngine:
             self.recording_allowed = bool(allowed) and bool(self.allow_disk_write)
 
     def is_file_busy(self, fpath: str) -> bool:
-        """Перевірка, чи файл ще записується або фіналізується."""
-        norm = os.path.normpath(fpath)
-        if os.path.normpath(self._staging_dir) in norm:
+        """Перевірка, чи файл (або його .json sidecar) ще записується чи фіналізується."""
+        norm = os.path.normcase(os.path.normpath(os.path.abspath(fpath)))
+        staging_norm = os.path.normcase(os.path.normpath(os.path.abspath(self._staging_dir)))
+        if norm == staging_norm or norm.startswith(staging_norm + os.sep):
             return True
         with self.lock:
-            if self.active_filepath and os.path.normpath(self.active_filepath) == norm:
-                return True
-            if norm in self.finalizing_paths:
-                return True
+            if self.active_filepath:
+                act_norm = os.path.normcase(os.path.normpath(os.path.abspath(self.active_filepath)))
+                act_meta = os.path.normcase(os.path.normpath(os.path.abspath(_video_meta_path(self.active_filepath))))
+                if norm == act_norm or norm == act_meta:
+                    return True
+            for fin_p in self.finalizing_paths:
+                fn = os.path.normcase(os.path.normpath(os.path.abspath(fin_p)))
+                fm = os.path.normcase(os.path.normpath(os.path.abspath(_video_meta_path(fin_p))))
+                if norm == fn or norm == fm:
+                    return True
         return False
+
+    def _spawn_finalizer_thread(self, target):
+        t = threading.Thread(target=target, daemon=True)
+        with self.lock:
+            self.finalizer_threads = [ft for ft in self.finalizer_threads if ft.is_alive()]
+            self.finalizer_threads.append(t)
+        t.start()
+        return t
 
     # ------------------------------------------------------------------
     #  1. Режим прямого копіювання RTSP/URL потоку ('copy') без перекодування
     # ------------------------------------------------------------------
     def _flush_staging_files(self, exclude_path: str = None):
-        if not os.path.isdir(self._staging_dir):
-            return
-        try:
-            names = sorted(os.listdir(self._staging_dir))
-        except Exception:
-            return
-        for fname in names:
-            if not fname.lower().endswith(".mp4"):
-                continue
-            src = os.path.join(self._staging_dir, fname)
-            if exclude_path and os.path.normpath(src) == os.path.normpath(exclude_path):
-                continue
-            self._finalize_copied_segment(src)
+        with self._staging_lock:
+            if not os.path.isdir(self._staging_dir):
+                return
+            try:
+                names = sorted(os.listdir(self._staging_dir))
+            except Exception:
+                return
+            for fname in names:
+                if not fname.lower().endswith(".mp4"):
+                    continue
+                src = os.path.join(self._staging_dir, fname)
+                if exclude_path and os.path.normpath(src) == os.path.normpath(exclude_path):
+                    continue
+                self._finalize_copied_segment_locked(src)
 
     def _finalize_copied_segment(self, src_path: str, close_ts: float = None, prev_close_ts: float = None):
+        with self._staging_lock:
+            self._finalize_copied_segment_locked(src_path, close_ts=close_ts, prev_close_ts=prev_close_ts)
+
+    def _finalize_copied_segment_locked(self, src_path: str, close_ts: float = None, prev_close_ts: float = None):
         if not self.allow_disk_write:
             return
         if not src_path or not os.path.exists(src_path):
@@ -676,8 +738,16 @@ class VideoEngine:
                     pass
                 if cur_path and os.path.isfile(cur_path):
                     close_now = time.time()
-                    self._finalize_copied_segment(cur_path, close_ts=close_now, prev_close_ts=prev_close)
+                    prev_ts_snap = prev_close
                     prev_close = close_now
+                    if async_finalize:
+                        self._spawn_finalizer_thread(
+                            lambda p=cur_path, ct=close_now, pt=prev_ts_snap: self._finalize_copied_segment(
+                                p, close_ts=ct, prev_close_ts=pt
+                            )
+                        )
+                    else:
+                        self._finalize_copied_segment(cur_path, close_ts=close_now, prev_close_ts=prev_ts_snap)
 
             out_stream = None
             base_dts = None
@@ -708,18 +778,24 @@ class VideoEngine:
 
                 now_t = time.time()
                 today_s = datetime.now().strftime("%Y-%m-%d")
+                is_kf = bool(getattr(packet, "is_keyframe", False))
                 if out_container is None:
+                    # Чекаємо перший ключовий кадр (IDR), щоб сегмент не починався з пошкоджених P/B-кадрів
+                    if (not is_kf) and (now_t - wait_kf_since) < 6.0:
+                        continue
                     out_stream = _open_new_seg()
                     base_dts = None
                     last_dts = -1
                 else:
+                    elapsed_seg = now_t - seg_open_ts
                     need_split = (
-                        ((now_t - seg_open_ts) >= seg_sec_now and packet.is_keyframe)
-                        or ((now_t - seg_open_ts) >= (seg_sec_now + 5.0))
-                        or (today_s != seg_day)
+                        (elapsed_seg >= seg_sec_now and is_kf)
+                        or (today_s != seg_day and is_kf)
+                        or (elapsed_seg >= (seg_sec_now + 15.0))
+                        or (today_s != seg_day and elapsed_seg >= 15.0)
                     )
                     if need_split:
-                        _close_cur_seg()
+                        _close_cur_seg(async_finalize=True)
                         out_stream = _open_new_seg()
                         base_dts = None
                         last_dts = -1
@@ -740,7 +816,7 @@ class VideoEngine:
                 out_container.mux(packet)
                 wrote_any = True
 
-            _close_cur_seg()
+            _close_cur_seg(async_finalize=False)
             return True
         except Exception as e:
             if not wrote_any:
@@ -768,7 +844,7 @@ class VideoEngine:
                 self._pyav_recording = False
                 self._active_encoder_label = ""
 
-    def _direct_copy_loop(self):
+    def _direct_copy_loop(self, my_gen: int):
         with self.lock:
             allow_write_init = self.allow_disk_write
         if not allow_write_init:
@@ -781,20 +857,21 @@ class VideoEngine:
         try:
             while True:
                 with self.lock:
-                    running = self.is_running
+                    running = self.is_running and (self._writer_gen == my_gen)
                     allowed = self.recording_allowed
                     allow_write = self.allow_disk_write
                     only_obj = self.record_only_with_objects
                     obj_present = self._ai_object_present
                     src_url = str(self.source or "").strip()
                     seg_sec = max(3.0, float(self.segment_duration_sec))
+                    codec_now = self.codec
                     self._copy_restart_requested = False
 
                 if not running or not allow_write:
                     break
-                if not allowed or (only_obj and not obj_present) or not _is_network_stream(src_url) or self.codec != "copy" or (av is None and not self.ffmpeg_exe):
-                    if self.codec != "copy":
-                        break
+                if codec_now != "copy" or not _is_network_stream(src_url) or (av is None and not self.ffmpeg_exe):
+                    break
+                if not allowed or (only_obj and not obj_present):
                     time.sleep(0.25)
                     continue
 
@@ -803,7 +880,7 @@ class VideoEngine:
                     self._flush_staging_files()
                     if ok_pyav:
                         with self.lock:
-                            still_run = self.is_running
+                            still_run = self.is_running and (self._writer_gen == my_gen)
                             still_copy = (self.codec == "copy")
                         if not still_run or not still_copy:
                             break
@@ -911,7 +988,13 @@ class VideoEngine:
                         break
                     time.sleep(0.25)
 
-                reader_t.join(timeout=2.0)
+                reader_t.join(timeout=5.0)
+                for pipe in (proc.stdin, proc.stdout):
+                    if pipe is not None:
+                        try:
+                            pipe.close()
+                        except Exception:
+                            pass
                 with self.lock:
                     if self.ffmpeg_proc is proc:
                         self.ffmpeg_proc = None
@@ -920,15 +1003,12 @@ class VideoEngine:
                 self._flush_staging_files()
 
                 with self.lock:
-                    still_running = self.is_running
+                    still_running = self.is_running and (self._writer_gen == my_gen)
                     still_allow = self.allow_disk_write
                     cur_codec = self.codec
 
-                if not still_running or not still_allow:
+                if not still_running or not still_allow or cur_codec != "copy":
                     break
-                if cur_codec != "copy":
-                    self._writer_loop()
-                    return
 
                 if (time.time() - start_ts) < 1.5:
                     time.sleep(2.0)
@@ -1002,15 +1082,16 @@ class VideoEngine:
                 "-threads", str(cpu_threads),
             ])
 
-        if self.max_bitrate_kbps > 0:
+        if self.max_bitrate_kbps > 0 and codec_name not in ("h264_amf", "hevc_amf"):
             args.extend([
                 "-maxrate", f"{self.max_bitrate_kbps}k",
                 "-bufsize", f"{self.max_bitrate_kbps * 2}k",
             ])
         if (out_w, out_h) != (even_w, even_h) and cv2 is None:
             args.extend(["-vf", f"scale={out_w}:{out_h}"])
+        pix_fmt = "nv12" if codec_name in ("h264_qsv", "hevc_qsv") else "yuv420p"
         args.extend([
-            "-pix_fmt", "yuv420p",
+            "-pix_fmt", pix_fmt,
             "-movflags", "+faststart",
         ])
         return args
@@ -1069,6 +1150,7 @@ class VideoEngine:
                 ]
                 cmd.extend(self._build_ffmpeg_encoder_args(enc, in_w, in_h, out_w, out_h))
                 cmd.append(out_path)
+                proc = None
                 try:
                     proc = subprocess.Popen(
                         cmd,
@@ -1079,17 +1161,36 @@ class VideoEngine:
                     )
                     time.sleep(0.08)
                     if proc.poll() is not None:
-                        raise RuntimeError(f"encoder {enc} exited with code {proc.returncode}")
-                    self.ffmpeg_proc = proc
-                    self.cv_writer = None
+                        rc = proc.returncode
+                        if proc.stdin:
+                            try:
+                                proc.stdin.close()
+                            except Exception:
+                                pass
+                        raise RuntimeError(f"encoder {enc} exited with code {rc}")
+                    with self.lock:
+                        self.ffmpeg_proc = proc
+                        self.cv_writer = None
+                        if enc != target_codec:
+                            self._hw_fallback_triggered = True
                     used_label = enc
                     opened = True
-                    if enc != target_codec:
-                        self._hw_fallback_triggered = True
                     break
                 except Exception as e:
                     print(f"[VideoEngine] Не вдалося запустити '{enc}' ({e}), пробуємо резерв")
-                    self.ffmpeg_proc = None
+                    if proc is not None:
+                        try:
+                            if proc.stdin:
+                                proc.stdin.close()
+                        except Exception:
+                            pass
+                        try:
+                            if proc.poll() is None:
+                                proc.kill()
+                        except Exception:
+                            pass
+                    with self.lock:
+                        self.ffmpeg_proc = None
             if not opened:
                 use_ffmpeg = False
 
@@ -1102,8 +1203,9 @@ class VideoEngine:
             if not writer.isOpened():
                 print(f"[VideoEngine] Не вдалося відкрити VideoWriter для {out_path}")
                 return False
-            self.cv_writer = writer
-            self.ffmpeg_proc = None
+            with self.lock:
+                self.cv_writer = writer
+                self.ffmpeg_proc = None
             used_label = "mp4v"
 
         with self.lock:
@@ -1122,23 +1224,22 @@ class VideoEngine:
         return True
 
     def _close_segment_async(self, block: bool = False, meta_info: dict = None):
-        proc = self.ffmpeg_proc
-        writer = self.cv_writer
-        fpath = self.active_filepath
-        day_folder = self.current_day_folder
-        time_display = self.current_time_display
-        seg_start_fallback = float(self.segment_start_ts or 0.0)
-        default_fps = float(self.fps or 15.0)
-
-        self.ffmpeg_proc = None
-        self.cv_writer = None
         with self.lock:
+            proc = self.ffmpeg_proc
+            writer = self.cv_writer
+            fpath = self.active_filepath
+            self.ffmpeg_proc = None
+            self.cv_writer = None
             self.active_filepath = None
             self._active_encoder_label = ""
             meta_snap = dict(meta_info or self._active_seg_meta or {})
             self._active_seg_meta = None
-            if fpath:
+            if (proc is not None or writer is not None) and fpath:
                 self.finalizing_paths.add(os.path.normpath(fpath))
+        day_folder = self.current_day_folder
+        time_display = self.current_time_display
+        seg_start_fallback = float(self.segment_start_ts or 0.0)
+        default_fps = float(self.fps or 15.0)
 
         if proc is None and writer is None:
             return
@@ -1217,11 +1318,13 @@ class VideoEngine:
                 self.finalizer_threads.append(t)
             t.start()
 
-    def _writer_loop(self):
-        seg_fps = max(1.0, float(self.fps))
+    def _writer_loop(self, my_gen: int):
+        with self.lock:
+            seg_fps = max(1.0, float(self.fps))
         interval = 1.0 / seg_fps
         seg_perf0 = time.perf_counter()
         seg_frames_written = 0
+        write_fail_streak = 0
         last_src_frame = None
         last_out_buf = None
         last_cv_frame = None
@@ -1232,9 +1335,14 @@ class VideoEngine:
         try:
             while True:
                 with self.lock:
-                    running = self.is_running
+                    running = self.is_running and (self._writer_gen == my_gen)
                     allowed = self.recording_allowed
                     allow_write = self.allow_disk_write
+                    only_obj = self.record_only_with_objects
+                    obj_present = self._ai_object_present
+                    seg_dur_sec = float(self.segment_duration_sec)
+                    cfg_fps = float(self.fps)
+                    direct_copy_now = self.is_direct_copy_active()
                     frame = self.latest_frame
                     frame_ts = self.latest_frame_ts
                     restart_req = self._copy_restart_requested
@@ -1243,16 +1351,15 @@ class VideoEngine:
                 if not running or not allow_write:
                     break
 
-                if self.is_direct_copy_active():
+                if direct_copy_now:
                     self._close_segment_async(block=True, meta_info=dict(seg_meta_cur) if seg_meta_cur else None)
                     seg_meta_cur = None
-                    self._direct_copy_loop()
                     return
 
                 now_wall = time.time()
                 if (
                     not allowed
-                    or (self.record_only_with_objects and not self._ai_object_present)
+                    or (only_obj and not obj_present)
                     or frame is None
                     or (now_wall - frame_ts) > 3.0
                 ):
@@ -1278,8 +1385,8 @@ class VideoEngine:
                     restart_req
                     or (self.ffmpeg_proc is None and self.cv_writer is None)
                     or (even_w != self.segment_w or even_h != self.segment_h)
-                    or (dur_by_frames >= self.segment_duration_sec)
-                    or ((now_wall - self.segment_start_ts) >= (self.segment_duration_sec + 2.0))
+                    or (dur_by_frames >= seg_dur_sec)
+                    or ((now_wall - self.segment_start_ts) >= (seg_dur_sec + 2.0))
                     or (today_str != self.current_day_folder)
                 )
 
@@ -1385,10 +1492,12 @@ class VideoEngine:
                     write_ok = False
 
                 if write_ok:
+                    write_fail_streak = 0
                     seg_frames_written += write_n
                     if seg_meta_cur is not None:
                         seg_meta_cur["frames"] = int(seg_frames_written)
                 else:
+                    write_fail_streak += 1
                     self._close_segment_async(block=False, meta_info=dict(seg_meta_cur) if seg_meta_cur else None)
                     seg_meta_cur = None
                     seg_frames_written = 0
@@ -1397,6 +1506,8 @@ class VideoEngine:
                     last_cv_frame = None
                     prev_out_buf = None
                     prev_cv_frame = None
+                    time.sleep(min(5.0, 0.25 * (2 ** min(write_fail_streak - 1, 4))))
+                    continue
 
                 next_tick = seg_perf0 + (seg_frames_written * interval)
                 sleep_dur = next_tick - time.perf_counter()
@@ -1520,9 +1631,10 @@ def list_video_segments(cam_archive_dir: str, target_timestamps=None, margin_sec
 
     candidates = []
     for root_dir, _, files in os.walk(video_root):
-        if "_staging" in root_dir:
-            continue
         rel_dir = os.path.relpath(root_dir, video_root)
+        rel_parts = [p.lower() for p in rel_dir.split(os.sep) if p and p != "."]
+        if "_staging" in rel_parts:
+            continue
         day_candidate = rel_dir.split(os.sep)[0] if rel_dir != "." else ""
         for fname in files:
             if not fname.lower().endswith((".mp4", ".avi", ".mkv")):
@@ -1798,6 +1910,7 @@ MODULE_SPEC = {
     "stop_engine": lambda eng, wait=True: eng.stop(wait=wait) if eng is not None else None,
     "restart_if_mode_changed": lambda eng: eng.restart_if_mode_changed() if eng is not None else None,
     "set_allowed": lambda eng, allowed: eng.set_allowed(allowed) if eng is not None else None,
+    "set_ai_object_present": lambda eng, present: eng.set_ai_object_present(present) if eng is not None else None,
     "push_frame": lambda eng, frame, allowed=True, frame_ts=None, ai_object_present=None: eng.push_frame(frame, allowed=allowed, frame_ts=frame_ts, ai_object_present=ai_object_present) if eng is not None else None,
     "needs_decoded_frames": lambda eng, cfg, src: not (eng is not None and eng.is_direct_copy_active()),
     "is_recording": lambda eng: bool(eng is not None and eng.is_currently_recording()),

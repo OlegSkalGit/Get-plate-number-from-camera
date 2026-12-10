@@ -14,18 +14,19 @@ set "SELF_TMP=%WORK_DIR%\0_INSTALL.bat"
 if /i not "%~1"=="--no-self-update" (
     if not exist "%WORK_DIR%" mkdir "%WORK_DIR%"
     echo Перевірка оновлення 0_INSTALL.bat...
+    set "ANPR_SELF_PATH=%~f0"
     powershell -NoProfile -ExecutionPolicy Bypass -Command ^
       "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; " ^
       "try { " ^
-      "  $u = '%SELF_URL%?t=' + [DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); " ^
+      "  $u = $env:SELF_URL + '?t=' + [DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); " ^
       "  $wc = New-Object System.Net.WebClient; " ^
       "  $bytes = $wc.DownloadData($u); " ^
       "  $txt = [Text.Encoding]::UTF8.GetString($bytes); " ^
       "  if ($txt -match '@echo off') { " ^
       "    $norm = ($txt -replace \"`r`n\", \"`n\") -replace \"`n\", \"`r`n\"; " ^
-      "    [IO.File]::WriteAllText('%SELF_TMP%', $norm, (New-Object System.Text.UTF8Encoding($false))); " ^
-      "    $h1 = (Get-FileHash '%~f0' -Algorithm SHA256).Hash; " ^
-      "    $h2 = (Get-FileHash '%SELF_TMP%' -Algorithm SHA256).Hash; " ^
+      "    [IO.File]::WriteAllText($env:SELF_TMP, $norm, (New-Object System.Text.UTF8Encoding($false))); " ^
+      "    $h1 = (Get-FileHash -LiteralPath $env:ANPR_SELF_PATH -Algorithm SHA256).Hash; " ^
+      "    $h2 = (Get-FileHash -LiteralPath $env:SELF_TMP -Algorithm SHA256).Hash; " ^
       "    if ($h1 -ne $h2) { exit 42 } " ^
       "  } " ^
       "} catch { exit 0 }; exit 0"
@@ -38,7 +39,8 @@ if /i not "%~1"=="--no-self-update" (
 if exist "%~dp0ANPR_Monitor\ANPR_Monitor.exe" (
     echo.
     echo Увага: папка ANPR_Monitor вже існує.
-    choice /C YN /N /M "Видалити її та завантажити оновлення? [Y - Так / N - Відхилити]: "
+    echo Налаштування ^(config.json^) та локальний архів буде збережено автоматично.
+    choice /C YN /N /M "Оновити ANPR_Monitor до останньої версії? [Y - Так / N - Відхилити]: "
     if errorlevel 2 (
         echo Завантаження скасовано користувачем.
         exit /b 0
@@ -55,7 +57,7 @@ where curl.exe >nul 2>&1
 if %errorlevel%==0 (
     curl.exe -fL "%REPO_URL%" -o "%REPO_ZIP%"
 ) else (
-    powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -Uri '%REPO_URL%' -OutFile '%REPO_ZIP%'"
+    powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -Uri $env:REPO_URL -OutFile $env:REPO_ZIP"
 )
 if errorlevel 1 (
     echo [ПОМИЛКА] Не вдалося завантажити репозиторій з GitHub.
@@ -68,7 +70,7 @@ echo ========================================================
 echo   Розпакування файлів у TMP...
 echo ========================================================
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
-  "Expand-Archive -Path '%REPO_ZIP%' -DestinationPath '%REPO_EXT%' -Force"
+  "Expand-Archive -LiteralPath $env:REPO_ZIP -DestinationPath $env:REPO_EXT -Force"
 if errorlevel 1 (
     echo [ПОМИЛКА] Не вдалося розпакувати архів.
     pause
@@ -122,7 +124,9 @@ for %%M in (best.onnx cct_xs_v2_global.onnx cct_xs_v2_global_plate_config.yaml s
         if !errorlevel!==0 (
             curl.exe -fL "https://media.githubusercontent.com/media/OlegSkalGit/Get-plate-number-from-camera/main/models/%%M" -o "%WORK_DIR%\models\%%M"
         ) else (
-            powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -Uri 'https://media.githubusercontent.com/media/OlegSkalGit/Get-plate-number-from-camera/main/models/%%M' -OutFile '%WORK_DIR%\models\%%M'"
+            set "ANPR_MODEL_URL=https://media.githubusercontent.com/media/OlegSkalGit/Get-plate-number-from-camera/main/models/%%M"
+            set "ANPR_MODEL_OUT=%WORK_DIR%\models\%%M"
+            powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -Uri $env:ANPR_MODEL_URL -OutFile $env:ANPR_MODEL_OUT"
         )
     )
 )
@@ -149,12 +153,38 @@ cd /d "%~dp0"
 
 echo.
 echo ========================================================
-echo   Перенесення ANPR_Monitor та видалення TMP...
+echo   Перенесення ANPR_Monitor ^(зі збереженням даних^) та очищення TMP...
 echo ========================================================
-if exist "%~dp0ANPR_Monitor" rmdir /s /q "%~dp0ANPR_Monitor"
+set "BACKUP_DIR=%~dp0_ANPR_UserDataBackup"
+if exist "%BACKUP_DIR%" rmdir /s /q "%BACKUP_DIR%"
+if exist "%~dp0ANPR_Monitor" (
+    mkdir "%BACKUP_DIR%"
+    if exist "%~dp0ANPR_Monitor\config.json" copy /Y "%~dp0ANPR_Monitor\config.json" "%BACKUP_DIR%\config.json" > nul
+    for %%D in (archive cameras faces_db plates_db cuda ort_backends) do (
+        if exist "%~dp0ANPR_Monitor\%%D" (
+            move "%~dp0ANPR_Monitor\%%D" "%BACKUP_DIR%\%%D" > nul 2>&1
+            if errorlevel 1 robocopy "%~dp0ANPR_Monitor\%%D" "%BACKUP_DIR%\%%D" /E /MOVE > nul
+        )
+    )
+    rmdir /s /q "%~dp0ANPR_Monitor"
+)
 move "%WORK_DIR%\dist\ANPR_Monitor" "%~dp0ANPR_Monitor" > nul
 if errorlevel 1 (
     robocopy "%WORK_DIR%\dist\ANPR_Monitor" "%~dp0ANPR_Monitor" /E /MOVE > nul
+)
+if exist "%BACKUP_DIR%" (
+    if exist "%BACKUP_DIR%\config.json" copy /Y "%BACKUP_DIR%\config.json" "%~dp0ANPR_Monitor\config.json" > nul
+    for %%D in (archive cameras faces_db plates_db cuda ort_backends) do (
+        if exist "%BACKUP_DIR%\%%D" (
+            if not exist "%~dp0ANPR_Monitor\%%D" (
+                move "%BACKUP_DIR%\%%D" "%~dp0ANPR_Monitor\%%D" > nul 2>&1
+                if errorlevel 1 robocopy "%BACKUP_DIR%\%%D" "%~dp0ANPR_Monitor\%%D" /E /MOVE > nul
+            ) else (
+                robocopy "%BACKUP_DIR%\%%D" "%~dp0ANPR_Monitor\%%D" /E /MOVE > nul
+            )
+        )
+    )
+    rmdir /s /q "%BACKUP_DIR%"
 )
 
 if exist "%WORK_DIR%\0_INSTALL.bat" copy /Y "%WORK_DIR%\0_INSTALL.bat" "%~dp00_INSTALL.bat" > nul

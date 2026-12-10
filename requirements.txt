@@ -1,0 +1,11 @@
+# Core computer vision & ONNX AI dependencies (CPU default; GPU backends managed in ort_backends/)
+opencv-python>=4.9.0
+numpy>=1.26.0
+pillow>=10.0.0
+onnxruntime>=1.18.0
+PyYAML>=6.0
+fast-alpr>=0.3.0
+fast-plate-ocr>=1.0.0
+imageio-ffmpeg>=0.5.0
+psutil>=5.9.0
+av>=12.0.0

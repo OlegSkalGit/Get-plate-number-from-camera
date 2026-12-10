@@ -133,6 +133,77 @@ def format_geometry_str(left, top, width, height) -> str:
     return f"{int(width)}x{int(height)}{x_s}{y_s}"
 
 
+def format_pos_str(left, top) -> str:
+    x_s = f"+{int(left)}" if int(left) >= 0 else f"{int(left)}"
+    y_s = f"+{int(top)}" if int(top) >= 0 else f"{int(top)}"
+    return f"{x_s}{y_s}"
+
+
+def update_photo_image(prev_photo, pil_img):
+    """Оновлює існуючий ImageTk.PhotoImage через paste() без перестворення, якщо розмір збігається."""
+    from PIL import ImageTk
+
+    if pil_img is None:
+        return prev_photo
+    w, h = pil_img.size
+    if prev_photo is not None:
+        try:
+            if prev_photo.width() == w and prev_photo.height() == h:
+                prev_photo.paste(pil_img)
+                return prev_photo
+        except Exception:
+            pass
+    return ImageTk.PhotoImage(pil_img)
+
+
+def read_image_bgr_unicode(cv2_mod, fpath: str):
+    """Надійно читає зображення в BGR навіть на Windows-шляхах із кирилицею/Unicode."""
+    if not fpath:
+        return None
+    if cv2_mod is not None:
+        try:
+            import numpy as np
+            raw = np.fromfile(fpath, dtype=np.uint8)
+            if raw.size > 0:
+                img = cv2_mod.imdecode(raw, cv2_mod.IMREAD_COLOR)
+                if img is not None:
+                    return img
+        except Exception:
+            pass
+        try:
+            img = cv2_mod.imread(fpath)
+            if img is not None:
+                return img
+        except Exception:
+            pass
+    try:
+        import numpy as np
+        from PIL import Image
+        with Image.open(fpath) as pim:
+            pim.load()
+            rgb_arr = np.asarray(pim.convert("RGB"))
+            return rgb_arr[:, :, ::-1].copy()
+    except Exception:
+        return None
+
+
+def _safe_unbind_funcid(widget, sequence: str, funcid: str):
+    """Видаляє лише конкретний Tcl-обробник (funcid) із прив'язки, не ламаючи інші обробники."""
+    if widget is None or not funcid:
+        return
+    try:
+        cur = widget.bind(sequence) or ""
+        if cur:
+            lines = [ln for ln in cur.splitlines() if funcid not in ln]
+            widget.bind(sequence, "\n".join(lines))
+    except Exception:
+        pass
+    try:
+        widget.deletecommand(funcid)
+    except Exception:
+        pass
+
+
 class BorderlessWindowController:
     """
     Контролер безрамкового головного вікна (без стандартного заголовка ОС Windows):
@@ -365,7 +436,12 @@ class BorderlessWindowController:
                             except Exception:
                                 pass
                             self._orig_proc = 0
-                            return CallWindowProc(orig, h, msg, wp, lp)
+                            try:
+                                res = CallWindowProc(orig, h, msg, wp, lp)
+                            finally:
+                                self._wndproc_cb = None
+                            return res
+                        self._wndproc_cb = None
                 except Exception:
                     pass
 
@@ -749,12 +825,14 @@ class ScrollableFrame(tk.Frame):
 
         self._wheel_bound = False
         self._wheel_hook_toplevel = None
+        self._wheel_bind_ids = []
         self._suspend_scrollregion = False
         self.canvas.bind(EVT_ENTER, self._on_enter)
         self.canvas.bind(EVT_LEAVE, self._on_leave)
         self.inner.bind(EVT_ENTER, self._on_enter)
         self.inner.bind(EVT_LEAVE, self._on_leave)
         self.bind("<Map>", self._ensure_wheel_hook, add="+")
+        self.bind("<Destroy>", self._on_destroy, add="+")
         try:
             self.after_idle(self._ensure_wheel_hook)
         except Exception:
@@ -817,16 +895,36 @@ class ScrollableFrame(tk.Frame):
         except Exception:
             pass
 
+    def _detach_wheel_hook(self):
+        top = self._wheel_hook_toplevel
+        binds = list(self._wheel_bind_ids)
+        self._wheel_bind_ids = []
+        self._wheel_hook_toplevel = None
+        if top is not None and binds:
+            try:
+                if top.winfo_exists():
+                    for seq, fid in binds:
+                        _safe_unbind_funcid(top, seq, fid)
+            except Exception:
+                pass
+
+    def _on_destroy(self, event=None):
+        if event is not None and event.widget is not self:
+            return
+        self._detach_wheel_hook()
+
     def _ensure_wheel_hook(self, event=None):
         try:
             if not self.winfo_exists():
                 return
             top = self.winfo_toplevel()
             if self._wheel_hook_toplevel is not top:
+                self._detach_wheel_hook()
                 self._wheel_hook_toplevel = top
-                top.bind(EVT_MOUSEWHEEL, self._on_mousewheel, add="+")
-                top.bind(EVT_BTN4, self._on_mousewheel, add="+")
-                top.bind(EVT_BTN5, self._on_mousewheel, add="+")
+                for seq in (EVT_MOUSEWHEEL, EVT_BTN4, EVT_BTN5):
+                    fid = top.bind(seq, self._on_mousewheel, add="+")
+                    if fid:
+                        self._wheel_bind_ids.append((seq, fid))
         except Exception:
             pass
 
@@ -926,6 +1024,15 @@ class HelpButton(tk.Label):
         self.bind(EVT_ENTER, self._on_enter)
         self.bind(EVT_LEAVE, self._on_leave)
         self.bind("<Button-1>", self._on_click)
+        self.bind("<Destroy>", self._on_destroy, add="+")
+
+    def _on_destroy(self, event=None):
+        if event is not None and event.widget is not self:
+            return
+        self._cancel_hover()
+        self._hide_tooltip()
+        if getattr(_ACTIVE_HELP_POPOVER, "_owner_btn", None) is self:
+            close_active_help_popover()
 
     def _on_enter(self, event=None):
         self.configure(bg="#007acc", fg="#ffffff")
@@ -1017,7 +1124,7 @@ class HelpButton(tk.Label):
                 bx = max(vx + 8, self.winfo_rootx() - pw - 6)
             if by + ph > vy + vh - 10:
                 by = max(vy + 8, vy + vh - ph - 10)
-            pop.geometry(f"+{bx}+{by}")
+            pop.geometry(format_pos_str(bx, by))
         except Exception:
             pass
 
@@ -1319,7 +1426,7 @@ def bind_hover_tooltip(
                 bx = max(vx + 8, vx + vw - pw - 8)
             if by + ph > vy + vh - 8:
                 by = max(vy + 8, int(widget.winfo_rooty()) - ph - 4)
-            pop.geometry(f"+{bx}+{by}")
+            pop.geometry(format_pos_str(bx, by))
         except Exception:
             pass
         state["win"] = pop

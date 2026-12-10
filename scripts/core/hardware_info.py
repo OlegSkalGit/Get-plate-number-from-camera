@@ -33,20 +33,73 @@ except ImportError:
             text = key if default is None else str(default)
             return text.format(**kwargs) if kwargs else text
 
-try:
-    import psutil
-except ImportError:
-    psutil = None
+from scripts.core.hw.wheel_security import (
+    merge_nvidia_and_wmi_gpus,
+    resolve_system_exe,
+    safe_extract_zip_member,
+    validate_https_url,
+    validate_pip_package_spec,
+    verify_sha256_digest,
+    verify_sha256_file,
+)
 
-try:
-    import imageio_ffmpeg
-except ImportError:
-    imageio_ffmpeg = None
+# Ліниве завантаження важких залежностей, щоб імпорт у app.py не тягнув cv2/psutil/ffmpeg на старті
+psutil = None
+imageio_ffmpeg = None
+cv2 = None
+_OPT_IMPORT_LOCK = threading.Lock()
+_OPT_IMPORT_TRIED = set()
 
-try:
-    import cv2
-except ImportError:
-    cv2 = None
+
+def _get_psutil():
+    global psutil
+    if psutil is not None:
+        return psutil
+    with _OPT_IMPORT_LOCK:
+        if psutil is None and "psutil" not in _OPT_IMPORT_TRIED:
+            _OPT_IMPORT_TRIED.add("psutil")
+            try:
+                psutil = importlib.import_module("psutil")
+            except ImportError:
+                psutil = None
+        return psutil
+
+
+def _get_imageio_ffmpeg():
+    global imageio_ffmpeg
+    if imageio_ffmpeg is not None:
+        return imageio_ffmpeg
+    with _OPT_IMPORT_LOCK:
+        if imageio_ffmpeg is None and "imageio_ffmpeg" not in _OPT_IMPORT_TRIED:
+            _OPT_IMPORT_TRIED.add("imageio_ffmpeg")
+            try:
+                imageio_ffmpeg = importlib.import_module("imageio_ffmpeg")
+            except ImportError:
+                imageio_ffmpeg = None
+        return imageio_ffmpeg
+
+
+def _get_cv2():
+    global cv2
+    if cv2 is not None:
+        return cv2
+    with _OPT_IMPORT_LOCK:
+        if cv2 is None and "cv2" not in _OPT_IMPORT_TRIED:
+            _OPT_IMPORT_TRIED.add("cv2")
+            try:
+                cv2 = importlib.import_module("cv2")
+            except ImportError:
+                cv2 = None
+        return cv2
+
+
+_CUDA_ENV_LOCK = threading.Lock()
+_CUDA_DL_LOCK = threading.Lock()
+_CUDA_DLL_DIR_HANDLES = []
+_CUDA_REGISTERED_DIRS = set()
+_CUDA_PYPI_CACHE_LOCK = threading.Lock()
+_CUDA_PYPI_JSON_CACHE = {}  # url -> (ts, data)
+_CUDA_PYPI_CACHE_TTL_SEC = 300.0
 
 
 # Відстеження версій завантажених у пам'ять бібліотек vs версій на диску
@@ -404,17 +457,29 @@ def prepare_ort_backend_environment(base_dir: str = None, ai_backend: str = None
     chosen_dir = ""
 
     if req_mode == "auto":
+        nv_ok = None
+        cuda_dll_ok = None
         for cand_mode in ("cuda", "directml", "openvino", "cpu"):
             cand_pkg = ORT_BACKEND_TO_PACKAGE[cand_mode]
             cand_dir = get_ort_backend_dir(root, cand_mode)
-            if _is_ort_dir_valid(cand_dir, expected_pkg=cand_pkg):
-                chosen_mode = cand_mode
-                chosen_dir = cand_dir
-                break
-            elif cand_pkg in installed_map:
-                chosen_mode = cand_mode
-                chosen_dir = installed_map[cand_pkg]
-                break
+            has_cand = _is_ort_dir_valid(cand_dir, expected_pkg=cand_pkg) or (cand_pkg in installed_map)
+            if not has_cand:
+                continue
+            if cand_mode == "cuda":
+                if nv_ok is None:
+                    nv_ok = has_nvidia_gpu()
+                if not nv_ok:
+                    continue
+                if cuda_dll_ok is None:
+                    try:
+                        cuda_dll_ok = bool(check_cuda_libraries_status(root, allow_network=False).get("ready"))
+                    except Exception:
+                        cuda_dll_ok = False
+                if not cuda_dll_ok:
+                    continue
+            chosen_mode = cand_mode
+            chosen_dir = cand_dir if _is_ort_dir_valid(cand_dir, expected_pkg=cand_pkg) else installed_map[cand_pkg]
+            break
     else:
         cand_pkg = ORT_BACKEND_TO_PACKAGE.get(req_mode, "onnxruntime")
         cand_dir = get_ort_backend_dir(root, req_mode)
@@ -452,17 +517,18 @@ def prepare_ort_backend_environment(base_dir: str = None, ai_backend: str = None
             capi_dir = os.path.join(chosen_dir, "onnxruntime", "capi")
             if os.path.isdir(capi_dir):
                 norm_capi = os.path.normcase(os.path.normpath(capi_dir))
-                if norm_capi not in _CUDA_REGISTERED_DIRS:
-                    _CUDA_REGISTERED_DIRS.add(norm_capi)
-                    if hasattr(os, "add_dll_directory"):
-                        try:
-                            _CUDA_DLL_DIR_HANDLES.append(os.add_dll_directory(capi_dir))
-                        except Exception:
-                            pass
-                cur_p = os.environ.get("PATH") or ""
-                parts = [x for x in cur_p.split(os.pathsep) if x]
-                if norm_capi not in {os.path.normcase(os.path.normpath(x)) for x in parts}:
-                    os.environ["PATH"] = os.pathsep.join([capi_dir] + parts)
+                with _CUDA_ENV_LOCK:
+                    if norm_capi not in _CUDA_REGISTERED_DIRS:
+                        _CUDA_REGISTERED_DIRS.add(norm_capi)
+                        if hasattr(os, "add_dll_directory"):
+                            try:
+                                _CUDA_DLL_DIR_HANDLES.append(os.add_dll_directory(capi_dir))
+                            except Exception:
+                                pass
+                    cur_p = os.environ.get("PATH") or ""
+                    parts = [x for x in cur_p.split(os.pathsep) if x]
+                    if norm_capi not in {os.path.normcase(os.path.normpath(x)) for x in parts}:
+                        os.environ["PATH"] = os.pathsep.join([capi_dir] + parts)
             activated = True
         else:
             _ACTIVE_ORT_ROOT_DIR = ""
@@ -487,7 +553,8 @@ def prepare_ort_backend_environment(base_dir: str = None, ai_backend: str = None
 
 
 def _install_ort_wheel_into_dir(package_name: str, target_dir: str, progress_cb=None):
-    """Завантажує wheel з PyPI (з перевіркою SHA256) і розпаковує його в окрему підпапку ort_backends/<mode>/."""
+    """Завантажує wheel з PyPI (HTTPS + обов'язковий SHA256 + захист від Zip Slip) у ort_backends/<mode>/."""
+    _cleanup_ort_swap_trash(os.path.dirname(target_dir))
     cur_ver = ""
     if "onnxruntime" in sys.modules:
         cur_ver = str(getattr(sys.modules["onnxruntime"], "__version__", "") or "")
@@ -504,18 +571,20 @@ def _install_ort_wheel_into_dir(package_name: str, target_dir: str, progress_cb=
         preferred_ver=cur_ver,
         timeout_sec=15.0,
     )
+    whl_url = validate_https_url(wheel_info["url"])
 
-    stage_dir = target_dir + f".tmp_{os.getpid()}"
+    stage_dir = target_dir + f".tmp_{os.getpid()}_{int(time.time() * 1000)}"
     if os.path.isdir(stage_dir):
         shutil.rmtree(stage_dir, ignore_errors=True)
     os.makedirs(stage_dir, exist_ok=True)
 
+    trash_dir = ""
     try:
         with tempfile.TemporaryDirectory(prefix="ort_whl_") as dl_dir:
-            whl_path = os.path.join(dl_dir, wheel_info["filename"])
+            whl_path = os.path.join(dl_dir, os.path.basename(wheel_info["filename"]))
             if progress_cb:
                 progress_cb(f"{wheel_info['filename']} ({wheel_info['version']})...")
-            req = urllib.request.Request(wheel_info["url"], headers={"User-Agent": "ANPR-MultiCam-NVR/2.0"})
+            req = urllib.request.Request(whl_url, headers={"User-Agent": "ANPR-MultiCam-NVR/2.0"})
             with urllib.request.urlopen(req, timeout=180.0) as resp, open(whl_path, "wb") as out_f:
                 while True:
                     chunk = resp.read(262144)
@@ -523,17 +592,7 @@ def _install_ort_wheel_into_dir(package_name: str, target_dir: str, progress_cb=
                         break
                     out_f.write(chunk)
 
-            exp_sha = str(wheel_info.get("sha256") or "").lower()
-            if exp_sha:
-                h = hashlib.sha256()
-                with open(whl_path, "rb") as rf:
-                    while True:
-                        b = rf.read(262144)
-                        if not b:
-                            break
-                        h.update(b)
-                if h.hexdigest().lower() != exp_sha:
-                    raise RuntimeError(f"SHA256 mismatch for {wheel_info['filename']}")
+            verify_sha256_file(whl_path, wheel_info.get("sha256") or "", label=wheel_info["filename"])
 
             with zipfile.ZipFile(whl_path, "r") as zf:
                 for member in zf.infolist():
@@ -542,17 +601,29 @@ def _install_ort_wheel_into_dir(package_name: str, target_dir: str, progress_cb=
                     norm_m = member.filename.replace("\\", "/").lstrip("/")
                     if not (norm_m.startswith("onnxruntime/") or (norm_m.startswith("onnxruntime") and ".dist-info/" in norm_m)):
                         continue
-                    dest_p = os.path.join(stage_dir, *norm_m.split("/"))
-                    os.makedirs(os.path.dirname(dest_p), exist_ok=True)
-                    with zf.open(member, "r") as src_f, open(dest_p, "wb") as dst_f:
-                        shutil.copyfileobj(src_f, dst_f)
+                    safe_extract_zip_member(zf, member, stage_dir)
 
-        if os.path.isdir(target_dir):
-            shutil.rmtree(target_dir, ignore_errors=True)
         os.makedirs(os.path.dirname(target_dir), exist_ok=True)
+        if os.path.isdir(target_dir):
+            trash_dir = os.path.join(
+                os.path.dirname(target_dir),
+                f".ort_swap_trash_{os.path.basename(target_dir)}_{os.getpid()}_{int(time.time() * 1000)}",
+            )
+            try:
+                os.replace(target_dir, trash_dir)
+            except Exception:
+                shutil.rmtree(target_dir, ignore_errors=True)
+                trash_dir = ""
         os.replace(stage_dir, target_dir)
+        if trash_dir and os.path.isdir(trash_dir):
+            shutil.rmtree(trash_dir, ignore_errors=True)
         return True, wheel_info["version"]
     except Exception:
+        if trash_dir and os.path.isdir(trash_dir) and not os.path.isdir(target_dir):
+            try:
+                os.replace(trash_dir, target_dir)
+            except Exception:
+                pass
         if os.path.isdir(stage_dir):
             shutil.rmtree(stage_dir, ignore_errors=True)
         raise
@@ -655,7 +726,7 @@ def observe_loaded_libraries():
                 _LOADED_MEM_STATE[imp_name] = (matched_pkg or dist_cands[0], str(matched_ver))
 
 
-observe_loaded_libraries()
+# observe_loaded_libraries() викликається ліниво при діагностиці/установці, без побічного сканування на імпорті
 
 
 def _reset_pure_module_loaded_state(imp_name: str, pkg_name: str, ver: str):
@@ -846,14 +917,21 @@ def _winapi_memory_status():
             ("sullAvailExtendedVirtual", ctypes.c_uint64),
         ]
 
-    ms = MEMORYSTATUSEX()
-    ms.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
-    if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
-        total_gb = ms.ullTotalPhys / (1024.0 ** 3)
-        free_gb = ms.ullAvailPhys / (1024.0 ** 3)
-        used_gb = max(0.0, total_gb - free_gb)
-        pct = float(ms.dwMemoryLoad)
-        return total_gb, used_gb, free_gb, pct
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        fn = k32.GlobalMemoryStatusEx
+        fn.argtypes = [ctypes.POINTER(MEMORYSTATUSEX)]
+        fn.restype = wintypes.BOOL
+        ms = MEMORYSTATUSEX()
+        ms.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+        if fn(ctypes.byref(ms)):
+            total_gb = ms.ullTotalPhys / (1024.0 ** 3)
+            free_gb = ms.ullAvailPhys / (1024.0 ** 3)
+            used_gb = max(0.0, total_gb - free_gb)
+            pct = float(ms.dwMemoryLoad)
+            return total_gb, used_gb, free_gb, pct
+    except Exception:
+        pass
     return 0.0, 0.0, 0.0, 0.0
 
 
@@ -885,8 +963,11 @@ def _detect_disk_info_map_windows() -> dict:
         "}"
     )
     try:
+        ps_exe = resolve_system_exe("powershell.exe")
+        if not ps_exe:
+            return info_map
         res = subprocess.run(
-            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
+            [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
             capture_output=True,
             text=True,
             timeout=5,
@@ -934,11 +1015,6 @@ def _detect_disk_info_map_windows() -> dict:
     return info_map
 
 
-def _detect_disk_media_map_windows() -> dict:
-    """Повертає словник {'C': 'NVMe SSD', 'D': 'HDD', ...} через PowerShell CIM."""
-    return {k: v.get("media", "Disk") for k, v in _detect_disk_info_map_windows().items()}
-
-
 _NVML_LOCK = threading.Lock()
 _NVML_STATE = {
     "lib": None,
@@ -976,26 +1052,19 @@ def _detect_gpus_nvml():
         lib = _NVML_STATE["lib"]
         if lib is None:
             candidates = [
-                "nvml.dll",
                 os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "nvml.dll"),
                 os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "NVIDIA Corporation", "NVSMI", "nvml.dll"),
             ]
             loaded = None
             for cand in candidates:
+                if not os.path.isfile(cand):
+                    continue
                 try:
                     loaded = ctypes.WinDLL(cand)
                     break
                 except Exception:
                     continue
             if loaded is None:
-                _NVML_STATE["failed"] = True
-                return None
-
-            try:
-                if loaded.nvmlInit_v2() != 0:
-                    _NVML_STATE["failed"] = True
-                    return None
-            except Exception:
                 _NVML_STATE["failed"] = True
                 return None
 
@@ -1011,6 +1080,37 @@ def _detect_gpus_nvml():
                     ("gpu", ctypes.c_uint),
                     ("memory", ctypes.c_uint),
                 ]
+
+            try:
+                loaded.nvmlInit_v2.argtypes = []
+                loaded.nvmlInit_v2.restype = ctypes.c_int
+                loaded.nvmlShutdown.argtypes = []
+                loaded.nvmlShutdown.restype = ctypes.c_int
+                loaded.nvmlSystemGetDriverVersion.argtypes = [ctypes.c_char_p, ctypes.c_uint]
+                loaded.nvmlSystemGetDriverVersion.restype = ctypes.c_int
+                loaded.nvmlDeviceGetCount_v2.argtypes = [ctypes.POINTER(ctypes.c_uint)]
+                loaded.nvmlDeviceGetCount_v2.restype = ctypes.c_int
+                loaded.nvmlDeviceGetHandleByIndex_v2.argtypes = [ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)]
+                loaded.nvmlDeviceGetHandleByIndex_v2.restype = ctypes.c_int
+                loaded.nvmlDeviceGetName.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint]
+                loaded.nvmlDeviceGetName.restype = ctypes.c_int
+                loaded.nvmlDeviceGetMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.POINTER(_NvmlMemory)]
+                loaded.nvmlDeviceGetMemoryInfo.restype = ctypes.c_int
+                loaded.nvmlDeviceGetUtilizationRates.argtypes = [ctypes.c_void_p, ctypes.POINTER(_NvmlUtil)]
+                loaded.nvmlDeviceGetUtilizationRates.restype = ctypes.c_int
+                if hasattr(loaded, "nvmlDeviceGetEncoderUtilization"):
+                    loaded.nvmlDeviceGetEncoderUtilization.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint)]
+                    loaded.nvmlDeviceGetEncoderUtilization.restype = ctypes.c_int
+                if hasattr(loaded, "nvmlDeviceGetDecoderUtilization"):
+                    loaded.nvmlDeviceGetDecoderUtilization.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint)]
+                    loaded.nvmlDeviceGetDecoderUtilization.restype = ctypes.c_int
+
+                if loaded.nvmlInit_v2() != 0:
+                    _NVML_STATE["failed"] = True
+                    return None
+            except Exception:
+                _NVML_STATE["failed"] = True
+                return None
 
             drv = ""
             try:
@@ -1095,17 +1195,20 @@ def _detect_gpus_nvidia_smi():
         return nvml_gpus
 
     now = time.time()
-    if now < float(_NVML_STATE.get("smi_missing_until", 0.0)):
-        return []
-    if shutil.which("nvidia-smi") is None:
-        _NVML_STATE["smi_missing_until"] = now + 60.0
+    with _NVML_LOCK:
+        if now < float(_NVML_STATE.get("smi_missing_until", 0.0)):
+            return []
+    smi_exe = resolve_system_exe("nvidia-smi.exe")
+    if not smi_exe:
+        with _NVML_LOCK:
+            _NVML_STATE["smi_missing_until"] = now + 60.0
         return []
 
     gpus = []
     try:
         res = subprocess.run(
             [
-                "nvidia-smi",
+                smi_exe,
                 "--query-gpu=index,name,driver_version,memory.total,memory.used,memory.free,utilization.gpu,utilization.encoder,utilization.decoder",
                 "--format=csv,noheader,nounits",
             ],
@@ -1115,7 +1218,8 @@ def _detect_gpus_nvidia_smi():
             creationflags=_creation_flags(),
         )
         if res.returncode != 0 or not res.stdout.strip():
-            _NVML_STATE["smi_missing_until"] = now + 30.0
+            with _NVML_LOCK:
+                _NVML_STATE["smi_missing_until"] = now + 30.0
             return []
 
         def _num(s):
@@ -1148,9 +1252,11 @@ def _detect_gpus_nvidia_smi():
                 "live_metrics": True,
             })
     except Exception:
-        _NVML_STATE["smi_missing_until"] = now + 60.0
+        with _NVML_LOCK:
+            _NVML_STATE["smi_missing_until"] = now + 60.0
     if not gpus:
-        _NVML_STATE["smi_missing_until"] = now + 30.0
+        with _NVML_LOCK:
+            _NVML_STATE["smi_missing_until"] = now + 30.0
     return gpus
 
 
@@ -1165,8 +1271,11 @@ def _detect_gpus_wmi():
         "}"
     )
     try:
+        ps_exe = resolve_system_exe("powershell.exe")
+        if not ps_exe:
+            return gpus
         res = subprocess.run(
-            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
+            [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
             capture_output=True,
             text=True,
             timeout=4,
@@ -1308,126 +1417,6 @@ def _cleanup_ort_swap_trash(site_dir: str = ""):
             pass
 
 
-_cleanup_ort_swap_trash()
-
-
-def _install_ort_wheel_frozen(package_name: str, progress_cb=None):
-    """Перемикає пакет onnxruntime безпосередньо в --onedir EXE (папка _internal/onnxruntime/) без pip."""
-    ort_dir = _find_disk_ort_package_dir()
-    if not ort_dir or not os.path.isdir(ort_dir):
-        return False, tr(
-            "hw.ort.err_frozen",
-            "Switching pip packages is unavailable inside a compiled EXE. Use 1_SETUP.bat.",
-        )
-
-    site_dir = os.path.dirname(ort_dir)
-    _cleanup_ort_swap_trash(site_dir)
-
-    _cur_pkg, cur_ver, _cur_cuda = _read_disk_ort_package_info()
-    if not cur_ver and "onnxruntime" in sys.modules:
-        cur_ver = str(getattr(sys.modules["onnxruntime"], "__version__", "") or "")
-    py_tag = f"cp{sys.version_info.major}{sys.version_info.minor}"
-
-    if progress_cb:
-        progress_cb(tr("hw.ort.progress_installing", "Installing {pkg}...", pkg=package_name))
-
-    try:
-        wheel_info = _resolve_pypi_win_wheel(
-            package_name,
-            py_tag=py_tag,
-            preferred_ver=cur_ver,
-            timeout_sec=15.0,
-        )
-    except Exception as e:
-        return False, tr("hw.ort.err_exception", "Exception during installation: {err}", err=e)
-
-    moved_pairs = []
-    trash_dir = ""
-    try:
-        with tempfile.TemporaryDirectory(prefix="ort_whl_") as dl_dir:
-            whl_path = os.path.join(dl_dir, wheel_info["filename"])
-            if progress_cb:
-                progress_cb(f"{wheel_info['filename']} ({wheel_info['version']})...")
-            req = urllib.request.Request(wheel_info["url"], headers={"User-Agent": "ANPR-MultiCam-NVR/2.0"})
-            with urllib.request.urlopen(req, timeout=180.0) as resp, open(whl_path, "wb") as out_f:
-                while True:
-                    chunk = resp.read(262144)
-                    if not chunk:
-                        break
-                    out_f.write(chunk)
-
-            exp_sha = str(wheel_info.get("sha256") or "").lower()
-            if exp_sha:
-                h = hashlib.sha256()
-                with open(whl_path, "rb") as rf:
-                    while True:
-                        b = rf.read(262144)
-                        if not b:
-                            break
-                        h.update(b)
-                if h.hexdigest().lower() != exp_sha:
-                    raise RuntimeError(f"SHA256 mismatch for {wheel_info['filename']}")
-
-            if sys.platform == "win32" and ("onnxruntime" in sys.modules):
-                trash_dir = os.path.join(site_dir, f".ort_swap_trash_{os.getpid()}_{int(time.time() * 1000)}")
-                for walk_root, _dirs, files in os.walk(ort_dir):
-                    for fn in files:
-                        if fn.lower().endswith((".dll", ".pyd")):
-                            src = os.path.join(walk_root, fn)
-                            rel = os.path.relpath(src, ort_dir)
-                            dst = os.path.join(trash_dir, rel)
-                            os.makedirs(os.path.dirname(dst), exist_ok=True)
-                            os.replace(src, dst)
-                            moved_pairs.append((src, dst))
-
-            try:
-                for name in os.listdir(site_dir):
-                    low = name.lower()
-                    if low.endswith(".dist-info") and low.startswith("onnxruntime"):
-                        shutil.rmtree(os.path.join(site_dir, name), ignore_errors=True)
-            except Exception:
-                pass
-
-            with zipfile.ZipFile(whl_path, "r") as zf:
-                for member in zf.infolist():
-                    if member.is_dir():
-                        continue
-                    norm_m = member.filename.replace("\\", "/").lstrip("/")
-                    if not (norm_m.startswith("onnxruntime/") or (norm_m.startswith("onnxruntime") and ".dist-info/" in norm_m)):
-                        continue
-                    dest_p = os.path.join(site_dir, *norm_m.split("/"))
-                    os.makedirs(os.path.dirname(dest_p), exist_ok=True)
-                    with zf.open(member, "r") as src_f, open(dest_p, "wb") as dst_f:
-                        shutil.copyfileobj(src_f, dst_f)
-
-        if trash_dir and os.path.isdir(trash_dir):
-            shutil.rmtree(trash_dir, ignore_errors=True)
-        importlib.invalidate_caches()
-
-        ort_loaded = "onnxruntime" in sys.modules
-        loaded_pkg = get_ort_loaded_package() if ort_loaded else ""
-        if ort_loaded and loaded_pkg and loaded_pkg != package_name:
-            return True, tr(
-                "hw.ort.installed_restart",
-                "Package '{pkg}' installed on disk. Since the onnxruntime C-extension is already loaded in memory, restart the application.",
-                pkg=package_name,
-            )
-        return True, tr(
-            "hw.ort.installed_ok",
-            "Package '{pkg}' installed successfully.",
-            pkg=package_name,
-        )
-    except Exception as e:
-        for src, dst in moved_pairs:
-            if os.path.exists(dst) and not os.path.exists(src):
-                try:
-                    os.makedirs(os.path.dirname(src), exist_ok=True)
-                    os.replace(dst, src)
-                except Exception:
-                    pass
-        return False, tr("hw.ort.err_exception", "Exception during installation: {err}", err=e)
-
-
 def install_ort_package(package_name: str, progress_cb=None, base_dir: str = None):
     """
     Встановлює варіант onnxruntime в ізольовану підпапку <base_dir>/ort_backends/<mode>/,
@@ -1479,7 +1468,7 @@ def install_ort_package(package_name: str, progress_cb=None, base_dir: str = Non
                     py_exe = cand
             try:
                 subprocess.run(
-                    [py_exe, "-m", "pip", "install", "openvino"],
+                    [py_exe, "-m", "pip", "install", "--", "openvino"],
                     capture_output=True,
                     text=True,
                     timeout=300,
@@ -1511,11 +1500,6 @@ def install_ort_package(package_name: str, progress_cb=None, base_dir: str = Non
 # ------------------------------------------------------------------
 #  Перевірка та автоматичне завантаження бібліотек CUDA / cuDNN у папку cuda/
 # ------------------------------------------------------------------
-_CUDA_ENV_LOCK = threading.Lock()
-_CUDA_DL_LOCK = threading.Lock()
-_CUDA_DLL_DIR_HANDLES = []
-_CUDA_REGISTERED_DIRS = set()
-_CUDA_PYPI_JSON_CACHE = {}
 
 
 def get_cuda_dir(base_dir: str) -> str:
@@ -1551,7 +1535,8 @@ def _write_cuda_manifest(cuda_dir: str, data: dict):
 
 
 def _fetch_pypi_json(url: str, timeout_sec: float = 10.0) -> dict:
-    req = urllib.request.Request(url, headers={"User-Agent": "ANPR-MultiCam-NVR/2.0"})
+    safe_url = validate_https_url(url)
+    req = urllib.request.Request(safe_url, headers={"User-Agent": "ANPR-MultiCam-NVR/2.0"})
     with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
@@ -1559,13 +1544,25 @@ def _fetch_pypi_json(url: str, timeout_sec: float = 10.0) -> dict:
 def detect_target_cuda_major(base_dir: str = "", allow_network: bool = False) -> str:
     """
     Визначає потрібну мажорну версію CUDA ('12' або '13') для встановленого/цільового onnxruntime-gpu.
-    Перевіряє спочатку метадані встановленого на диску onnxruntime-gpu, потім onnxruntime_validation,
-    потім локальний cuda_manifest.json або PyPI JSON.
+    Перевіряє активний пакет, ізольований ort_backends/cuda, onnxruntime_validation, локальний маніфест і PyPI.
     """
     importlib.invalidate_caches()
     conflicts = get_installed_ort_conflicts()
     active_disk_pkg = conflicts.get("active_disk_pkg") or ""
     active_disk_ver = conflicts.get("active_disk_version") or ""
+
+    # 0. Ізольований ort_backends/cuda/onnxruntime (навіть якщо зараз активний інший бекенд)
+    iso_cuda_ver = ""
+    if base_dir:
+        iso_cuda_ort = os.path.join(get_ort_backend_dir(base_dir, "cuda"), "onnxruntime")
+        if os.path.isdir(iso_cuda_ort):
+            _ipkg, iver, icuda = _read_ort_pkg_info_from_dir(iso_cuda_ort)
+            if icuda:
+                maj = str(icuda).split(".")[0].strip()
+                if maj.isdigit():
+                    return maj
+            if iver:
+                iso_cuda_ver = iver
 
     # 1. Метадані встановленого на диску onnxruntime-gpu (лише якщо активний саме він, а не застарілий .dist-info)
     if active_disk_pkg == "onnxruntime-gpu":
@@ -1598,18 +1595,22 @@ def detect_target_cuda_major(base_dir: str = "", allow_network: bool = False) ->
         except Exception:
             pass
 
-    # 3. Версія активного onnxruntime-gpu на диску (якщо інший варіант — питаємо актуальний реліз на PyPI)
-    disk_ort_ver = active_disk_ver if active_disk_pkg == "onnxruntime-gpu" else ""
+    # 3. Версія активного або ізольованого onnxruntime-gpu на диску
+    disk_ort_ver = (active_disk_ver if active_disk_pkg == "onnxruntime-gpu" else "") or iso_cuda_ver
     if allow_network:
         try:
             url = (
                 f"https://pypi.org/pypi/onnxruntime-gpu/{disk_ort_ver}/json"
                 if disk_ort_ver else "https://pypi.org/pypi/onnxruntime-gpu/json"
             )
-            data = _CUDA_PYPI_JSON_CACHE.get(url)
+            now_m = time.monotonic()
+            with _CUDA_PYPI_CACHE_LOCK:
+                cached = _CUDA_PYPI_JSON_CACHE.get(url)
+                data = cached[1] if (cached and (now_m - cached[0]) < _CUDA_PYPI_CACHE_TTL_SEC) else None
             if data is None:
                 data = _fetch_pypi_json(url, timeout_sec=8.0)
-                _CUDA_PYPI_JSON_CACHE[url] = data
+                with _CUDA_PYPI_CACHE_LOCK:
+                    _CUDA_PYPI_JSON_CACHE[url] = (now_m, data)
             reqs = (data.get("info") or {}).get("requires_dist") or []
             for r in reqs:
                 low = r.lower()
@@ -1774,8 +1775,19 @@ def _search_win_path_dll(dll_name: str) -> str:
     if sys.platform != "win32":
         return ""
     try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        fn = k32.SearchPathW
+        fn.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.LPCWSTR,
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.LPWSTR),
+        ]
+        fn.restype = wintypes.DWORD
         buf = ctypes.create_unicode_buffer(1024)
-        n = ctypes.windll.kernel32.SearchPathW(None, str(dll_name), None, 1024, buf, None)
+        n = fn(None, str(dll_name), None, 1024, buf, None)
         if n > 0 and buf.value and os.path.isfile(buf.value):
             return buf.value
     except Exception:
@@ -1987,12 +1999,14 @@ def check_cuda_libraries_status(base_dir: str, cuda_major: str = None, allow_net
             "missing_dlls": missing_dlls,
         })
 
+    missing_opt = [k for k in missing_any if k not in set(missing_req)]
     return {
         "cuda_dir": local_cuda,
         "cuda_major": maj,
         "ready": len(missing_req) == 0,
         "all_required_in_local": all_req_local,
         "missing_required": missing_req,
+        "missing_optional": missing_opt,
         "missing_any": missing_any,
         "components": comp_rows,
         "msvc_ok": _check_msvc_runtime(),
@@ -2049,11 +2063,14 @@ def prepare_cuda_dll_environment(base_dir: str, preload: bool = True) -> dict:
                 has_local_dlls = os.path.isdir(local_cuda) and any(
                     fn.lower().endswith(".dll") for fn in os.listdir(local_cuda)
                 )
-                # Попереднє завантаження cublasLt/cublas/cudart/cudnn у правильному порядку
+                # Попереднє завантаження лише DLL цільової мажорної версії CUDA (12 або 13), щоб не змішувати два рантайми
                 if has_local_dlls:
-                    for ordered in (
-                        "cublasLt64_13.dll", "cublas64_13.dll", "cudart64_13.dll", "cufft64_12.dll",
-                        "cublasLt64_12.dll", "cublas64_12.dll", "cudart64_12.dll", "cufft64_11.dll",
+                    target_maj = detect_target_cuda_major(base_dir, allow_network=False)
+                    if str(target_maj).isdigit() and int(target_maj) >= 13:
+                        core_dlls = ("cublasLt64_13.dll", "cublas64_13.dll", "cudart64_13.dll", "cufft64_12.dll")
+                    else:
+                        core_dlls = ("cublasLt64_12.dll", "cublas64_12.dll", "cudart64_12.dll", "cufft64_11.dll")
+                    cudnn_dlls = (
                         "curand64_10.dll",
                         "cudnn_engines_runtime_compiled64_9.dll",
                         "cudnn_engines_precompiled64_9.dll",
@@ -2063,7 +2080,8 @@ def prepare_cuda_dll_environment(base_dir: str, preload: bool = True) -> dict:
                         "cudnn_graph64_9.dll",
                         "cudnn64_9.dll",
                         "cudnn_engines_tensor_ir64_9.dll",
-                    ):
+                    )
+                    for ordered in core_dlls + cudnn_dlls:
                         cand = os.path.join(local_cuda, ordered)
                         if os.path.isfile(cand):
                             try:
@@ -2242,9 +2260,10 @@ def download_cuda_libraries(
                     force=True,
                 )
                 winfo = _resolve_pypi_win_wheel(pkg_name, compat_prefix=comp["compat_prefix"])
-                whl_path = os.path.join(tmp_dir, winfo["filename"])
+                dl_url = validate_https_url(winfo["url"])
+                whl_path = os.path.join(tmp_dir, os.path.basename(winfo["filename"]))
 
-                req = urllib.request.Request(winfo["url"], headers={"User-Agent": "ANPR-MultiCam-NVR/2.0"})
+                req = urllib.request.Request(dl_url, headers={"User-Agent": "ANPR-MultiCam-NVR/2.0"})
                 hasher = hashlib.sha256()
                 done_bytes = 0
                 tot_bytes = max(0, int(winfo.get("size") or 0))
@@ -2294,8 +2313,9 @@ def download_cuda_libraries(
                                     )
                                 )
 
-                exp_sha = winfo.get("sha256")
-                if exp_sha and hasher.hexdigest().lower() != exp_sha.lower():
+                try:
+                    verify_sha256_digest(hasher.hexdigest(), winfo.get("sha256") or "", label=winfo["filename"])
+                except RuntimeError:
                     raise RuntimeError(
                         tr(
                             "hw.cuda.dl.sha_mismatch",
@@ -2453,23 +2473,26 @@ class HardwareMonitor:
     def __init__(self, base_dir: str):
         self.base_dir = base_dir
         self._lock = threading.Lock()
+        self._probe_lock = threading.Lock()
+        self._static_ready = threading.Event()
+        ps_mod = _get_psutil()
         self._cpu_name = _read_cpu_name_windows()
-        self._cpu_phys = psutil.cpu_count(logical=False) if psutil else None
+        self._cpu_phys = ps_mod.cpu_count(logical=False) if ps_mod else None
         self._cpu_log = os.cpu_count() or 1
         self._disk_media_map = {}
         self._disk_info_map = {}
         self._wmi_gpus = None
         self._last_caps = None
         self._last_caps_raw = None
-        self._proc = psutil.Process(os.getpid()) if psutil else None
+        self._proc = ps_mod.Process(os.getpid()) if ps_mod else None
         if self._proc is not None:
             try:
                 self._proc.cpu_percent(interval=None)
             except Exception:
                 pass
-        if psutil is not None:
+        if ps_mod is not None:
             try:
-                psutil.cpu_percent(interval=None)
+                ps_mod.cpu_percent(interval=None)
             except Exception:
                 pass
 
@@ -2477,13 +2500,19 @@ class HardwareMonitor:
 
     def _init_static_async(self):
         def _bg():
-            dinfo = _detect_disk_info_map_windows()
-            wgpus = _detect_gpus_wmi()
-            with self._lock:
-                self._disk_info_map = dinfo
-                self._disk_media_map = {k: v.get("media", "Disk") for k, v in dinfo.items()}
-                self._wmi_gpus = wgpus
+            try:
+                dinfo = _detect_disk_info_map_windows()
+                wgpus = _detect_gpus_wmi()
+                with self._lock:
+                    self._disk_info_map = dinfo
+                    self._disk_media_map = {k: v.get("media", "Disk") for k, v in dinfo.items()}
+                    self._wmi_gpus = wgpus
+            finally:
+                self._static_ready.set()
         threading.Thread(target=_bg, daemon=True).start()
+
+    def wait_static_ready(self, timeout: float = 6.0) -> bool:
+        return self._static_ready.wait(timeout=max(0.1, float(timeout)))
 
     def refresh_static(self):
         dinfo = _detect_disk_info_map_windows()
@@ -2492,6 +2521,7 @@ class HardwareMonitor:
             self._disk_info_map = dinfo
             self._disk_media_map = {k: v.get("media", "Disk") for k, v in dinfo.items()}
             self._wmi_gpus = wgpus
+        self._static_ready.set()
 
     def refresh_all(self, force: bool = True) -> dict:
         """Перечитує бібліотеки з диска, оновлює метадані дисків/GPU і перетестовує прискорювачі."""
@@ -2539,12 +2569,13 @@ class HardwareMonitor:
             wmi_gpus = list(self._wmi_gpus) if self._wmi_gpus is not None else []
 
         # CPU
+        ps_mod = _get_psutil()
         cpu_pct = 0.0
         proc_cpu_pct = 0.0
         cpu_freq_mhz = None
-        if psutil is not None:
+        if ps_mod is not None:
             try:
-                cpu_pct = float(psutil.cpu_percent(interval=None))
+                cpu_pct = float(ps_mod.cpu_percent(interval=None))
             except Exception:
                 pass
             if self._proc is not None:
@@ -2553,7 +2584,7 @@ class HardwareMonitor:
                 except Exception:
                     pass
             try:
-                fr = psutil.cpu_freq()
+                fr = ps_mod.cpu_freq()
                 if fr and fr.current:
                     cpu_freq_mhz = round(float(fr.current), 0)
             except Exception:
@@ -2561,8 +2592,8 @@ class HardwareMonitor:
 
         # RAM
         proc_ram_mb = 0.0
-        if psutil is not None:
-            vm = psutil.virtual_memory()
+        if ps_mod is not None:
+            vm = ps_mod.virtual_memory()
             ram_total = vm.total / (1024.0 ** 3)
             ram_avail = vm.available / (1024.0 ** 3)
             ram_used = max(0.0, ram_total - ram_avail)
@@ -2577,19 +2608,13 @@ class HardwareMonitor:
 
         # GPUs (NVIDIA live + WMI для інтегрованих/AMD)
         nv_gpus = _detect_gpus_nvidia_smi()
-        gpus = list(nv_gpus)
-        nv_names = {g["name"].lower() for g in nv_gpus}
-        for wg in wmi_gpus:
-            if wg["name"].lower() not in nv_names and wg["vendor"] != "NVIDIA":
-                gpus.append(wg)
-        if not gpus and wmi_gpus:
-            gpus = wmi_gpus
+        gpus = merge_nvidia_and_wmi_gpus(nv_gpus, wmi_gpus)
 
         # Диски
         disks = []
-        if include_disks and psutil is not None:
+        if include_disks and ps_mod is not None:
             try:
-                parts = psutil.disk_partitions(all=False)
+                parts = ps_mod.disk_partitions(all=False)
                 seen_mounts = set()
                 for p in parts:
                     if "cdrom" in p.opts.lower() or not p.fstype:
@@ -2599,7 +2624,7 @@ class HardwareMonitor:
                         continue
                     seen_mounts.add(mount)
                     try:
-                        usage = psutil.disk_usage(mount)
+                        usage = ps_mod.disk_usage(mount)
                     except Exception:
                         continue
                     letter = mount.replace(":", "").replace("\\", "").strip().upper()
@@ -3060,10 +3085,18 @@ class HardwareMonitor:
             if not force and self._last_caps is not None:
                 return self._last_caps
 
+        with self._probe_lock:
+            with self._lock:
+                if not force and self._last_caps is not None:
+                    return self._last_caps
+            return self._probe_acceleration_capabilities_locked()
+
+    def _probe_acceleration_capabilities_locked(self) -> dict:
         metrics = self.get_live_metrics()
         gpu_vendors = {g["vendor"] for g in metrics["gpus"]}
         has_nvidia = "NVIDIA" in gpu_vendors
-        has_intel_gpu = "Intel" in gpu_vendors or "Intel" in metrics["cpu"]["name"]
+        has_intel_gpu = "Intel" in gpu_vendors
+        has_intel_cpu = "INTEL" in str((metrics.get("cpu") or {}).get("name") or "").upper()
         has_amd = "AMD" in gpu_vendors
 
         prepare_cuda_dll_environment(self.base_dir, preload=False)
@@ -3136,9 +3169,10 @@ class HardwareMonitor:
             ort_probes["openvino"] = _test_ort_provider_raw("OpenVINOExecutionProvider")
 
         ffmpeg_exe = None
-        if imageio_ffmpeg is not None:
+        iff_mod = _get_imageio_ffmpeg()
+        if iff_mod is not None:
             try:
-                ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+                ffmpeg_exe = iff_mod.get_ffmpeg_exe()
             except Exception:
                 pass
 
@@ -3200,16 +3234,17 @@ class HardwareMonitor:
         ocl_available = False
         ocl_device = ""
         cv_cuda_cnt = 0
-        if cv2 is not None:
+        cv_mod = _get_cv2()
+        if cv_mod is not None:
             try:
-                ocl_available = bool(cv2.ocl.haveOpenCL())
+                ocl_available = bool(cv_mod.ocl.haveOpenCL())
                 if ocl_available:
-                    ocl_device = cv2.ocl.Device.getDefault().name() or "OpenCL GPU"
+                    ocl_device = cv_mod.ocl.Device.getDefault().name() or "OpenCL GPU"
             except Exception:
                 pass
             try:
-                if hasattr(cv2, "cuda"):
-                    cv_cuda_cnt = int(cv2.cuda.getCudaEnabledDeviceCount())
+                if hasattr(cv_mod, "cuda"):
+                    cv_cuda_cnt = int(cv_mod.cuda.getCudaEnabledDeviceCount())
             except Exception:
                 pass
 
@@ -3224,7 +3259,7 @@ class HardwareMonitor:
             "cuda_libs_status": cuda_libs_status,
             "ort_probes": ort_probes,
             "trt_ready": trt_ready,
-            "ffmpeg_exe_ok": bool(ffmpeg_exe),
+            "ffmpeg_exe_ok": bool(ffmpeg_exe_ok),
             "enc_probes": enc_probes,
             "hw_decoders": hw_decoders,
             "opencv_opencl": {"supported": ocl_available, "device": ocl_device},
@@ -3232,7 +3267,8 @@ class HardwareMonitor:
             "hardware_flags": {
                 "has_nvidia": bool(has_nvidia),
                 "has_amd": bool(has_amd),
-                "has_intel": bool(has_intel_gpu),
+                "has_intel": bool(has_intel_gpu or has_intel_cpu),
+                "has_intel_gpu": bool(has_intel_gpu),
                 "cpu_name": str((metrics.get("cpu") or {}).get("name") or ""),
                 "cpu_cores": (metrics.get("cpu") or {}).get("physical_cores"),
                 "cpu_threads": (metrics.get("cpu") or {}).get("logical_threads"),
@@ -3284,14 +3320,24 @@ def ensure_python_packages(packages: list, progress_cb=None) -> dict:
     pkgs = []
     seen_req = set()
     for raw in raw_pkgs:
-        norm = _norm_pkg_name(raw)
+        try:
+            safe_raw = validate_pip_package_spec(raw)
+        except ValueError as ve:
+            return {
+                "ok": False,
+                "installed": [],
+                "failed": [raw],
+                "needs_restart": False,
+                "message": str(ve),
+            }
+        norm = _norm_pkg_name(safe_raw)
         if not norm or norm in seen_req:
             continue
         seen_req.add(norm)
         aliases = _PACKAGE_ALIASES.get(norm, (norm,))
         if any(_norm_pkg_name(a) in installed_map for a in aliases):
             continue
-        pkgs.append(raw)
+        pkgs.append(safe_raw)
     if not pkgs:
         return {
             "ok": True,
@@ -3330,7 +3376,7 @@ def ensure_python_packages(packages: list, progress_cb=None) -> dict:
 
     try:
         res = subprocess.run(
-            [py_exe, "-m", "pip", "install", *pkgs],
+            [py_exe, "-m", "pip", "install", "--", *pkgs],
             capture_output=True,
             text=True,
             timeout=600,
@@ -3344,7 +3390,7 @@ def ensure_python_packages(packages: list, progress_cb=None) -> dict:
                 if progress_cb:
                     progress_cb(tr("hw.pip.installing_one", "Installing {pkg}...", pkg=pkg))
                 r_one = subprocess.run(
-                    [py_exe, "-m", "pip", "install", pkg],
+                    [py_exe, "-m", "pip", "install", "--", pkg],
                     capture_output=True,
                     text=True,
                     timeout=300,
@@ -3403,15 +3449,7 @@ def determine_optimal_ort_package(live_metrics: dict = None) -> tuple:
     """
     gpus = (live_metrics or {}).get("gpus") if isinstance(live_metrics, dict) else None
     if gpus is None:
-        nv = _detect_gpus_nvidia_smi()
-        wmi = _detect_gpus_wmi()
-        gpus = list(nv)
-        nv_names = {g["name"].lower() for g in nv}
-        for wg in wmi:
-            if wg["name"].lower() not in nv_names and wg["vendor"] != "NVIDIA":
-                gpus.append(wg)
-        if not gpus:
-            gpus = wmi
+        gpus = merge_nvidia_and_wmi_gpus(_detect_gpus_nvidia_smi(), _detect_gpus_wmi())
 
     vendors = {g.get("vendor") for g in (gpus or [])}
     cpu_name = ((live_metrics or {}).get("cpu") or {}).get("name") or _read_cpu_name_windows()
@@ -3682,7 +3720,6 @@ def run_full_autosetup(
     ort_switched = False
     active_ort_pkg = cur_ort
 
-    ort_locked_frozen = False
     if target_ort not in installed_ort_map:
         _emit(
             2,
@@ -3770,15 +3807,18 @@ def run_full_autosetup(
                     warnings.append(
                         tr("hw.setup.step3.warn_dl", "Failed to download CUDA DLLs: {msg}", msg=dl_res.get("message"))
                     )
-                    if not ort_locked_frozen and ort_install_fn is None and fallback_ort == "onnxruntime-directml":
+                    if ort_install_fn is None and fallback_ort == "onnxruntime-directml":
                         _emit(3, total_steps, 56, tr("hw.setup.step3.fallback_dml", "Attempting switch to DirectML (no CUDA DLLs)..."))
                         ok_dml, msg_dml = install_ort_package("onnxruntime-directml", progress_cb=lambda t: _emit(3, total_steps, 57, t), base_dir=base_dir)
                         if ok_dml:
                             ort_switched = True
                             active_ort_pkg = "onnxruntime-directml"
                             _emit(3, total_steps, 58, f"✔ {msg_dml}")
-                    elif not ort_locked_frozen and ort_install_fn is not None and fallback_ort == "onnxruntime-directml":
-                        ok_dml, msg_dml = ort_install_fn("onnxruntime-directml", progress_cb=lambda t: _emit(3, total_steps, 57, t))
+                    elif ort_install_fn is not None and fallback_ort == "onnxruntime-directml":
+                        try:
+                            ok_dml, msg_dml = ort_install_fn("onnxruntime-directml", progress_cb=lambda t: _emit(3, total_steps, 57, t), base_dir=base_dir)
+                        except TypeError:
+                            ok_dml, msg_dml = ort_install_fn("onnxruntime-directml", progress_cb=lambda t: _emit(3, total_steps, 57, t))
                         if ok_dml:
                             ort_switched = True
                             active_ort_pkg = "onnxruntime-directml"
@@ -3868,7 +3908,7 @@ def run_full_autosetup(
         # 5a. Шаблон для нових камер
         tpl_mods = new_cfg.setdefault("default_camera_modules", {})
         tpl_rec = registry.recommend_camera_modules(
-            caps,
+            eff_caps,
             cam_cfg=None,
             cur_modules=tpl_mods,
             active_cam_count=max(1, active_cams),
@@ -3891,7 +3931,7 @@ def run_full_autosetup(
         for cam in cams:
             cmods = cam.setdefault("modules", {})
             crec = registry.recommend_camera_modules(
-                caps,
+                eff_caps,
                 cam_cfg=cam,
                 cur_modules=cmods,
                 active_cam_count=max(1, active_cams),
@@ -3975,856 +4015,7 @@ def run_full_autosetup(
     }
 
 
-def assess_ai_modes(base_dir: str, caps: dict = None, live_metrics: dict = None) -> dict:
-    """
-    Повертає структуровану оцінку всіх режимів AI ('auto', 'cuda', 'directml', 'openvino', 'cpu')
-    для поточного ПК: апаратну підтримку, режим із найкращою швидкодією та точний список кроків
-    (лише того, що справді потрібно довстановити для вибраного режиму, без перевстановлення наявного).
-    """
-    caps = caps if isinstance(caps, dict) else {}
-    hw_flags = caps.get("hardware_flags") if isinstance(caps.get("hardware_flags"), dict) else {}
-    ai_backends = caps.get("ai_backends") if isinstance(caps.get("ai_backends"), dict) else {}
-
-    if isinstance(live_metrics, dict) and ("gpus" in live_metrics or "cpu" in live_metrics):
-        gpus = list(live_metrics.get("gpus") or [])
-        cpu_info = live_metrics.get("cpu") or {}
-        cpu_name = str(cpu_info.get("name") or hw_flags.get("cpu_name") or _read_cpu_name_windows())
-        phys = cpu_info.get("physical_cores") or hw_flags.get("cpu_cores")
-        logi = cpu_info.get("logical_threads") or hw_flags.get("cpu_threads") or (os.cpu_count() or 4)
-        has_nvidia = any(g.get("vendor") == "NVIDIA" for g in gpus)
-        has_amd = any(g.get("vendor") == "AMD" for g in gpus)
-        has_intel = any(g.get("vendor") == "Intel" for g in gpus) or ("INTEL" in cpu_name.upper())
-    elif hw_flags:
-        gpus = list(hw_flags.get("gpus") or [])
-        cpu_name = str(hw_flags.get("cpu_name") or _read_cpu_name_windows())
-        phys = hw_flags.get("cpu_cores")
-        logi = hw_flags.get("cpu_threads") or (os.cpu_count() or 4)
-        has_nvidia = bool(hw_flags.get("has_nvidia"))
-        has_amd = bool(hw_flags.get("has_amd"))
-        has_intel = bool(hw_flags.get("has_intel"))
-    else:
-        nv = _detect_gpus_nvidia_smi()
-        wmi = _detect_gpus_wmi()
-        gpus = list(nv)
-        nv_names = {g["name"].lower() for g in nv}
-        for wg in wmi:
-            if wg["name"].lower() not in nv_names and wg["vendor"] != "NVIDIA":
-                gpus.append(wg)
-        if not gpus:
-            gpus = wmi
-        cpu_name = _read_cpu_name_windows()
-        phys = psutil.cpu_count(logical=False) if psutil is not None else None
-        logi = (psutil.cpu_count(logical=True) if psutil is not None else None) or (os.cpu_count() or 4)
-        has_nvidia = any(g.get("vendor") == "NVIDIA" for g in gpus)
-        has_amd = any(g.get("vendor") == "AMD" for g in gpus)
-        has_intel = any(g.get("vendor") == "Intel" for g in gpus) or ("INTEL" in cpu_name.upper())
-
-    if (ai_backends.get("cuda") or {}).get("supported"):
-        has_nvidia = True
-
-    nv_names = [g.get("name", "NVIDIA GPU") for g in gpus if g.get("vendor") == "NVIDIA"]
-    gpu_names = [g.get("name", "GPU") for g in gpus]
-    has_any_gpu = bool(gpus)
-
-    ort_pkg_raw = str(caps.get("ort_package") or get_installed_ort_package() or "")
-    if ort_pkg_raw in ("не встановлено", "not installed"):
-        ort_pkg_raw = ""
-    ort_pkg = ort_pkg_raw or tr("hw.ort_not_installed", "not installed")
-    ort_loaded_pkg = str(caps.get("ort_loaded_package") or get_ort_loaded_package() or "")
-    ort_restart_req = bool(caps.get("ort_restart_required"))
-    installed_ort_map = list_installed_ort_backends(base_dir)
-    ort_frozen = False
-
-    cuda_st = (
-        caps.get("cuda_libraries")
-        if isinstance(caps.get("cuda_libraries"), dict)
-        else check_cuda_libraries_status(base_dir, allow_network=False)
-    )
-    cuda_major = str(cuda_st.get("cuda_major") or "13")
-    cuda_ready = bool(cuda_st.get("ready"))
-    cuda_local = bool(cuda_st.get("all_required_in_local"))
-    miss_cuda_req = list(cuda_st.get("missing_required") or [])
-    miss_cuda_opt = list(cuda_st.get("missing_optional") or [])
-    msvc_ok = bool(cuda_st.get("msvc_ok", True))
-
-    if has_nvidia:
-        best_mode = "cuda"
-    elif (sys.platform == "win32" and has_any_gpu) or (ai_backends.get("directml") or {}).get("supported"):
-        best_mode = "directml"
-    elif (ai_backends.get("openvino") or {}).get("supported"):
-        best_mode = "openvino"
-    else:
-        best_mode = "cpu"
-
-    if (ai_backends.get("cuda") or {}).get("supported"):
-        eff_auto = "cuda"
-    elif (ai_backends.get("directml") or {}).get("supported"):
-        eff_auto = "directml"
-    elif (ai_backends.get("openvino") or {}).get("supported"):
-        eff_auto = "openvino"
-    else:
-        eff_auto = "cpu"
-
-    modes = {}
-
-    # 1. NVIDIA CUDA
-    cuda_cap = ai_backends.get("cuda") or {}
-    cuda_steps = []
-    if not has_nvidia:
-        cuda_steps.append({
-            "done": False,
-            "kind": "hw",
-            "label": tr("hw.mode.cuda.step_no_gpu", "NVIDIA GPU not detected"),
-            "detail": tr("hw.mode.cuda.step_no_gpu_det", "CUDA mode works only on NVIDIA GeForce / RTX / Quadro GPUs."),
-        })
-        modes["cuda"] = {
-            "id": "cuda",
-            "short_title": "🚀 CUDA",
-            "title": "NVIDIA CUDA GPU",
-            "role": tr("hw.mode.role.max_speed", "Max speed"),
-            "hw_supported": False,
-            "is_best": False,
-            "state": "unavailable",
-            "badge": tr("hw.mode.badge.no_gpu", "✖ No GPU"),
-            "headline": tr("hw.mode.cuda.no_gpu_head", "No NVIDIA GPU was detected on this PC."),
-            "steps": cuda_steps,
-            "install_plan": {
-                "target_mode": "cuda",
-                "need_ort_pkg": None,
-                "need_cuda_dlls": False,
-                "needs_restart": False,
-                "can_install": False,
-                "action_label": "",
-            },
-        }
-    else:
-        cuda_steps.append({
-            "done": True,
-            "kind": "hw",
-            "label": tr(
-                "hw.mode.cuda.step_hw_ok",
-                "NVIDIA GPU: {gpus}",
-                gpus=", ".join(nv_names) if nv_names else tr("hw.mode.detected", "detected"),
-            ),
-            "detail": tr("hw.mode.cuda.step_hw_ok_det", "CUDA hardware acceleration is supported."),
-        })
-        need_gpu_ort = ("onnxruntime-gpu" not in installed_ort_map)
-        if not need_gpu_ort:
-            cuda_steps.append({
-                "done": True,
-                "kind": "ort",
-                "label": tr("hw.mode.cuda.step_ort_ok", "ONNX Runtime package: onnxruntime-gpu already installed"),
-                "detail": tr("hw.mode.ort_kept_det", "Existing package is preserved — no reinstall needed."),
-            })
-        else:
-            cuda_steps.append({
-                "done": False,
-                "kind": "ort",
-                "label": tr("hw.mode.cuda.step_ort_need", "Requires 'onnxruntime-gpu' (currently '{pkg}')", pkg=ort_pkg),
-                "detail": (
-                    tr("hw.mode.cuda.step_ort_need_det", "Switches only the ONNX Runtime package without reinstalling other modules.")
-                    if not ort_frozen
-                    else tr("hw.mode.ort_exe_det", "In the EXE build, install via 1_SETUP.bat.")
-                ),
-            })
-
-        need_cuda_dl = not cuda_ready
-        if cuda_ready:
-            loc_txt = (
-                tr("hw.mode.cuda.loc_local", "in local cuda/ folder")
-                if cuda_local
-                else tr("hw.mode.cuda.loc_sys", "in system / cuda/")
-            )
-            opt_miss_note = (
-                tr("hw.mode.cuda.opt_miss", " Optionally missing: {miss}.", miss=", ".join(miss_cuda_opt))
-                if miss_cuda_opt
-                else ""
-            )
-            cuda_steps.append({
-                "done": True,
-                "kind": "cuda_dll",
-                "label": tr("hw.mode.cuda.step_dll_ok", "CUDA {maj}.x + cuDNN 9 libraries: ready ({loc})", maj=cuda_major, loc=loc_txt),
-                "detail": tr("hw.mode.cuda.step_dll_ok_det", "All required DLLs are present.") + opt_miss_note,
-            })
-        else:
-            miss_str = ", ".join(miss_cuda_req) if miss_cuda_req else "CUDA/cuDNN DLL"
-            cuda_steps.append({
-                "done": False,
-                "kind": "cuda_dll",
-                "label": tr("hw.mode.cuda.step_dll_need", "Missing CUDA {maj}.x / cuDNN 9 DLLs ({miss})", maj=cuda_major, miss=miss_str),
-                "detail": tr("hw.mode.cuda.step_dll_need_det", "Automatically downloaded from PyPI into ./cuda/ (existing DLLs are not re-downloaded)."),
-            })
-
-        if not msvc_ok:
-            cuda_steps.append({
-                "done": False,
-                "kind": "info",
-                "label": tr("hw.mode.cuda.step_msvc", "Missing VC++ Redistributable (vcruntime140.dll)"),
-                "detail": tr("hw.mode.cuda.step_msvc_det", "Installing Microsoft Visual C++ 2015-2022 Redistributable x64 is recommended."),
-            })
-
-        cuda_needs_restart = bool(
-            (not need_gpu_ort) and cuda_ready and (not cuda_cap.get("supported"))
-            and (ort_restart_req or (ort_loaded_pkg and ort_loaded_pkg != "onnxruntime-gpu"))
-        )
-        if cuda_needs_restart:
-            cuda_steps.append({
-                "done": False,
-                "kind": "restart",
-                "label": tr("hw.mode.step_restart", "Application restart required ('{pkg}' is still in memory)", pkg=ort_loaded_pkg or "onnxruntime"),
-                "detail": tr("hw.mode.cuda.step_restart_det", "Files on disk are ready — simply restart the application."),
-            })
-
-        can_inst_cuda = bool((need_gpu_ort and not ort_frozen) or need_cuda_dl)
-        if cuda_cap.get("supported"):
-            c_state = "ready"
-            c_badge = tr("hw.mode.badge.ready", "✔ Ready")
-            c_head = tr("hw.mode.cuda.head_ready", "NVIDIA CUDA is fully ready — highest performance on this PC.")
-            c_act = ""
-        elif need_gpu_ort or need_cuda_dl:
-            c_state = "needs_setup"
-            c_badge = tr("hw.mode.cuda.badge_add", "⚙ Add CUDA")
-            if need_gpu_ort and need_cuda_dl:
-                c_act = tr("hw.mode.cuda.act_install", "⬇ Install CUDA")
-                c_head = tr("hw.mode.cuda.head_need_both", "To run CUDA, install onnxruntime-gpu and download missing CUDA DLLs.")
-            elif need_cuda_dl:
-                c_act = tr("hw.mode.cuda.act_dl_dll", "⬇ Download CUDA DLLs")
-                c_head = tr("hw.mode.cuda.head_need_dll", "onnxruntime-gpu is installed — just download missing DLLs into ./cuda/.")
-            else:
-                c_act = tr("hw.mode.cuda.act_install_ort", "⬇ Install onnxruntime-gpu")
-                c_head = tr("hw.mode.cuda.head_need_ort", "CUDA DLLs are ready — just switch package to onnxruntime-gpu.")
-        elif cuda_needs_restart:
-            c_state = "restart_required"
-            c_badge = tr("hw.mode.badge.restart", "⚠ Restart")
-            c_head = tr("hw.mode.cuda.head_restart", "Everything needed is already on disk! Restart the app to activate CUDA.")
-            c_act = ""
-        else:
-            c_state = "needs_setup"
-            c_badge = tr("hw.mode.badge.check", "⚠ Check")
-            c_head = str(cuda_cap.get("reason") or tr("hw.mode.cuda.head_fail", "Failed to initialize CUDA (check NVIDIA driver)."))
-            c_act = ""
-
-        modes["cuda"] = {
-            "id": "cuda",
-            "short_title": "🚀 CUDA",
-            "title": "NVIDIA CUDA GPU",
-            "role": tr("hw.mode.role.fastest", "Fastest") if best_mode == "cuda" else "NVIDIA GPU",
-            "hw_supported": True,
-            "is_best": (best_mode == "cuda"),
-            "state": c_state,
-            "badge": c_badge,
-            "headline": c_head,
-            "steps": cuda_steps,
-            "install_plan": {
-                "target_mode": "cuda",
-                "need_ort_pkg": "onnxruntime-gpu" if need_gpu_ort else None,
-                "need_cuda_dlls": need_cuda_dl,
-                "needs_restart": cuda_needs_restart,
-                "can_install": can_inst_cuda,
-                "action_label": c_act,
-            },
-        }
-
-    # 2. DirectML (DX12)
-    dml_cap = ai_backends.get("directml") or {}
-    dml_hw_ok = bool((sys.platform == "win32" and has_any_gpu) or dml_cap.get("supported"))
-    dml_steps = []
-    if not dml_hw_ok:
-        dml_steps.append({
-            "done": False,
-            "kind": "hw",
-            "label": tr("hw.mode.dml.step_no_gpu", "DirectX 12 GPU not detected (or non-Windows OS)"),
-            "detail": tr("hw.mode.dml.step_no_gpu_det", "DirectML runs via DirectX 12 on NVIDIA / AMD / Intel GPUs on Windows."),
-        })
-        modes["directml"] = {
-            "id": "directml",
-            "short_title": "🎮 DirectML",
-            "title": "DirectX 12 GPU (DirectML)",
-            "role": "DX12 GPU",
-            "hw_supported": False,
-            "is_best": False,
-            "state": "unavailable",
-            "badge": tr("hw.mode.badge.no_gpu", "✖ No GPU"),
-            "headline": tr("hw.mode.dml.no_gpu_head", "Hardware DirectX 12 GPU is unavailable."),
-            "steps": dml_steps,
-            "install_plan": {
-                "target_mode": "directml",
-                "need_ort_pkg": None,
-                "need_cuda_dlls": False,
-                "needs_restart": False,
-                "can_install": False,
-                "action_label": "",
-            },
-        }
-    else:
-        dml_steps.append({
-            "done": True,
-            "kind": "hw",
-            "label": tr(
-                "hw.mode.dml.step_hw_ok",
-                "DX12 GPU: {gpus}",
-                gpus=", ".join(gpu_names) if gpu_names else tr("hw.mode.detected", "detected"),
-            ),
-            "detail": tr("hw.mode.dml.step_hw_ok_det", "Requires no external CUDA libraries — uses DirectX 12 driver."),
-        })
-        need_dml_ort = ("onnxruntime-directml" not in installed_ort_map)
-        if not need_dml_ort:
-            dml_steps.append({
-                "done": True,
-                "kind": "ort",
-                "label": tr("hw.mode.dml.step_ort_ok", "ONNX Runtime package: onnxruntime-directml already installed"),
-                "detail": tr("hw.mode.ort_saved_det", "Existing package is preserved."),
-            })
-        else:
-            dml_steps.append({
-                "done": False,
-                "kind": "ort",
-                "label": tr("hw.mode.dml.step_ort_need", "Requires 'onnxruntime-directml' (currently '{pkg}')", pkg=ort_pkg),
-                "detail": (
-                    tr("hw.mode.dml.step_ort_nv_note", "Note: NVIDIA CUDA is usually faster than DirectML.")
-                    if has_nvidia
-                    else tr("hw.mode.dml.step_ort_no_cuda_note", "Installs in 1 click without CUDA Toolkit.")
-                ),
-            })
-
-        dml_needs_restart = bool(
-            (not need_dml_ort) and (not dml_cap.get("supported"))
-            and (ort_restart_req or (ort_loaded_pkg and ort_loaded_pkg != "onnxruntime-directml"))
-        )
-        if dml_needs_restart:
-            dml_steps.append({
-                "done": False,
-                "kind": "restart",
-                "label": tr("hw.mode.step_restart", "Application restart required ('{pkg}' is still in memory)", pkg=ort_loaded_pkg or "onnxruntime"),
-                "detail": tr("hw.mode.dml.step_restart_det", "Restart the application to activate DirectML."),
-            })
-
-        if dml_cap.get("supported"):
-            d_state, d_badge, d_act = "ready", tr("hw.mode.badge.ready", "✔ Ready"), ""
-            d_head = tr("hw.mode.dml.head_ready", "DirectML GPU is ready.")
-        elif need_dml_ort:
-            d_state = "needs_setup"
-            d_badge = tr("hw.mode.badge.install", "⚙ Install")
-            d_head = tr("hw.mode.dml.head_need_ort", "Switch ONNX Runtime package to 'onnxruntime-directml'.")
-            d_act = "" if ort_frozen else tr("hw.mode.dml.act_install", "⬇ Install DirectML")
-        elif dml_needs_restart:
-            d_state, d_badge, d_act = "restart_required", tr("hw.mode.badge.restart", "⚠ Restart"), ""
-            d_head = tr("hw.mode.dml.head_restart", "onnxruntime-directml is already on disk — restart the app.")
-        else:
-            d_state, d_badge, d_act = "needs_setup", tr("hw.mode.badge.check", "⚠ Check"), ""
-            d_head = str(dml_cap.get("reason") or tr("hw.mode.dml.head_fail", "DmlExecutionProvider failed to initialize."))
-
-        modes["directml"] = {
-            "id": "directml",
-            "short_title": "🎮 DirectML",
-            "title": "DirectX 12 GPU (DirectML)",
-            "role": tr("hw.mode.role.fastest", "Fastest") if best_mode == "directml" else "DX12 GPU",
-            "hw_supported": True,
-            "is_best": (best_mode == "directml"),
-            "state": d_state,
-            "badge": d_badge,
-            "headline": d_head,
-            "steps": dml_steps,
-            "install_plan": {
-                "target_mode": "directml",
-                "need_ort_pkg": "onnxruntime-directml" if need_dml_ort else None,
-                "need_cuda_dlls": False,
-                "needs_restart": dml_needs_restart,
-                "can_install": bool(need_dml_ort and not ort_frozen),
-                "action_label": d_act,
-            },
-        }
-
-    # 3. Intel OpenVINO
-    ov_cap = ai_backends.get("openvino") or {}
-    ov_hw_ok = bool(has_intel or ov_cap.get("supported"))
-    ov_steps = []
-    if not ov_hw_ok:
-        ov_steps.append({
-            "done": False,
-            "kind": "hw",
-            "label": tr("hw.mode.ov.step_no_intel", "Non-Intel CPU/GPU ({cpu})", cpu=cpu_name),
-            "detail": tr("hw.mode.ov.step_no_intel_det", "OpenVINO is optimized specifically for Intel processors and integrated/discrete graphics."),
-        })
-        modes["openvino"] = {
-            "id": "openvino",
-            "short_title": "🧠 OpenVINO",
-            "title": "Intel OpenVINO",
-            "role": "Intel AI",
-            "hw_supported": False,
-            "is_best": False,
-            "state": "unavailable",
-            "badge": tr("hw.mode.badge.intel_only", "✖ Intel only"),
-            "headline": tr("hw.mode.ov.no_intel_head", "Intel hardware platform not detected."),
-            "steps": ov_steps,
-            "install_plan": {
-                "target_mode": "openvino",
-                "need_ort_pkg": None,
-                "need_cuda_dlls": False,
-                "needs_restart": False,
-                "can_install": False,
-                "action_label": "",
-            },
-        }
-    else:
-        ov_steps.append({
-            "done": True,
-            "kind": "hw",
-            "label": tr("hw.mode.ov.step_hw_ok", "Intel platform: {cpu}", cpu=cpu_name),
-            "detail": tr("hw.mode.ov.step_hw_ok_det", "Supports Intel OpenVINO acceleration."),
-        })
-        need_ov_ort = ("onnxruntime-openvino" not in installed_ort_map)
-        if not need_ov_ort:
-            ov_steps.append({
-                "done": True,
-                "kind": "ort",
-                "label": tr("hw.mode.ov.step_ort_ok", "ONNX Runtime package: onnxruntime-openvino already installed"),
-                "detail": tr("hw.mode.ort_saved_det", "Existing package is preserved."),
-            })
-        else:
-            ov_steps.append({
-                "done": False,
-                "kind": "ort",
-                "label": tr("hw.mode.ov.step_ort_need", "Requires 'onnxruntime-openvino' (currently '{pkg}')", pkg=ort_pkg),
-                "detail": tr("hw.mode.ov.step_ort_need_det", "Optimizes execution on Intel CPU / iGPU."),
-            })
-        ov_needs_restart = bool(
-            (not need_ov_ort) and (not ov_cap.get("supported"))
-            and (ort_restart_req or (ort_loaded_pkg and ort_loaded_pkg != "onnxruntime-openvino"))
-        )
-        if ov_needs_restart:
-            ov_steps.append({
-                "done": False,
-                "kind": "restart",
-                "label": tr("hw.mode.step_restart", "Application restart required ('{pkg}' is still in memory)", pkg=ort_loaded_pkg or "onnxruntime"),
-                "detail": tr("hw.mode.ov.step_restart_det", "Restart the application to activate OpenVINO."),
-            })
-        if ov_cap.get("supported"):
-            o_state, o_badge, o_act = "ready", tr("hw.mode.badge.ready", "✔ Ready"), ""
-            o_head = tr("hw.mode.ov.head_ready", "Intel OpenVINO is ready.")
-        elif need_ov_ort:
-            o_state, o_badge = "needs_setup", tr("hw.mode.badge.install", "⚙ Install")
-            o_act = "" if ort_frozen else tr("hw.mode.ov.act_install", "⬇ Install OpenVINO")
-            o_head = tr("hw.mode.ov.head_need_ort", "Requires package 'onnxruntime-openvino'.")
-        elif ov_needs_restart:
-            o_state, o_badge, o_act = "restart_required", tr("hw.mode.badge.restart", "⚠ Restart"), ""
-            o_head = tr("hw.mode.ov.head_restart", "onnxruntime-openvino is already on disk — restart the app.")
-        else:
-            o_state, o_badge, o_act = "needs_setup", tr("hw.mode.badge.check", "⚠ Check"), ""
-            o_head = str(ov_cap.get("reason") or tr("hw.mode.ov.head_fail", "OpenVINOExecutionProvider failed to initialize."))
-
-        modes["openvino"] = {
-            "id": "openvino",
-            "short_title": "🧠 OpenVINO",
-            "title": "Intel OpenVINO",
-            "role": tr("hw.mode.role.fastest", "Fastest") if best_mode == "openvino" else "Intel AI",
-            "hw_supported": True,
-            "is_best": (best_mode == "openvino"),
-            "state": o_state,
-            "badge": o_badge,
-            "headline": o_head,
-            "steps": ov_steps,
-            "install_plan": {
-                "target_mode": "openvino",
-                "need_ort_pkg": "onnxruntime-openvino" if need_ov_ort else None,
-                "need_cuda_dlls": False,
-                "needs_restart": ov_needs_restart,
-                "can_install": bool(need_ov_ort and not ort_frozen),
-                "action_label": o_act,
-            },
-        }
-
-    # 4. CPU (ніколи не видаляє GPU-пакети!)
-    has_any_ort = bool(ort_pkg_raw or installed_ort_map)
-    cores_s = tr("hw.mode.cpu.cores_fmt", "{phys}c / {logi}t", phys=phys or "?", logi=logi or "?")
-    cpu_steps = [
-        {
-            "done": True,
-            "kind": "hw",
-            "label": tr("hw.mode.cpu.step_hw", "Processor: {cpu} ({cores})", cpu=cpu_name, cores=cores_s),
-            "detail": tr("hw.mode.cpu.step_hw_det", "Universal baseline mode for any computer."),
-        }
-    ]
-    if has_any_ort:
-        cpu_steps.append({
-            "done": True,
-            "kind": "ort",
-            "label": tr("hw.mode.cpu.step_ort_ok", "Package '{pkg}' already supports CPUExecutionProvider", pkg=ort_pkg),
-            "detail": tr("hw.mode.cpu.step_ort_ok_det", "No need to remove or reinstall GPU/DirectML libraries."),
-        })
-        if best_mode != "cpu":
-            best_title = modes[best_mode]["title"]
-            cpu_steps.append({
-                "done": True,
-                "kind": "info",
-                "label": tr("hw.mode.cpu.step_tip", "Tip: {best} is faster on this PC", best=best_title),
-                "detail": tr("hw.mode.cpu.step_tip_det", "CPU uses less GPU memory (VRAM) but processes frames slower than GPU."),
-            })
-        cpu_state, cpu_badge, cpu_act = ("ready", tr("hw.mode.badge.ready", "✔ Ready"), "")
-        cpu_head = tr("hw.mode.cpu.head_ready", "CPU mode is ready (installed GPU packages remain intact).")
-    else:
-        cpu_steps.append({
-            "done": False,
-            "kind": "ort",
-            "label": tr("hw.mode.cpu.step_ort_missing", "Package 'onnxruntime' is missing in environment"),
-            "detail": tr("hw.mode.cpu.step_ort_missing_det", "Base onnxruntime package must be installed."),
-        })
-        cpu_state = "needs_setup"
-        cpu_badge = tr("hw.mode.badge.install", "⚙ Install")
-        cpu_act = "" if ort_frozen else tr("hw.mode.cpu.act_install", "⬇ Install onnxruntime")
-        cpu_head = tr("hw.mode.cpu.head_missing", "Base onnxruntime package is missing.")
-
-    modes["cpu"] = {
-        "id": "cpu",
-        "short_title": tr("hw.mode.cpu.short_title", "🖥 CPU"),
-        "title": tr("hw.mode.cpu.title", "Processor (CPU)"),
-        "role": tr("hw.mode.role.fastest", "Fastest") if best_mode == "cpu" else tr("hw.mode.role.compatible", "Compatible"),
-        "hw_supported": True,
-        "is_best": (best_mode == "cpu"),
-        "state": cpu_state,
-        "badge": cpu_badge,
-        "headline": cpu_head,
-        "steps": cpu_steps,
-        "install_plan": {
-            "target_mode": "cpu",
-            "need_ort_pkg": None if has_any_ort else "onnxruntime",
-            "need_cuda_dlls": False,
-            "needs_restart": False,
-            "can_install": bool((not has_any_ort) and (not ort_frozen)),
-            "action_label": cpu_act,
-        },
-    }
-
-    # 5. AUTO (автовибір найкращого доступного)
-    best_info = modes[best_mode]
-    best_plan = best_info["install_plan"]
-    auto_steps = [
-        {
-            "done": True,
-            "kind": "info",
-            "label": tr("hw.mode.auto.step_cur", "AUTO currently uses: {cur}", cur=modes[eff_auto]["title"]),
-            "detail": tr("hw.mode.auto.step_cur_det", "Priority: CUDA → DirectML → OpenVINO → CPU."),
-        }
-    ]
-    if best_mode != eff_auto and best_info["state"] in ("needs_setup", "restart_required"):
-        if best_info["state"] == "restart_required":
-            auto_steps.append({
-                "done": False,
-                "kind": "restart",
-                "label": tr("hw.mode.auto.step_restart", "Optimal {best} is installed — restart required", best=best_info["title"]),
-                "detail": tr("hw.mode.auto.step_restart_det", "After restart, AUTO will automatically switch to it."),
-            })
-            auto_head = tr("hw.mode.auto.head_restart", "AUTO ready (currently {eff}, after restart — {best}).", eff=eff_auto.upper(), best=best_mode.upper())
-            auto_badge = tr("hw.mode.badge.restart", "⚠ Restart")
-            auto_state = "restart_required"
-            auto_install_plan = {
-                "target_mode": best_mode,
-                "need_ort_pkg": None,
-                "need_cuda_dlls": False,
-                "needs_restart": True,
-                "can_install": False,
-                "action_label": "",
-            }
-        else:
-            for st_item in best_info["steps"]:
-                if not st_item.get("done"):
-                    auto_steps.append(dict(st_item))
-            auto_head = tr("hw.mode.auto.head_can_faster", "AUTO currently uses {eff}; you can enable faster {best} in 1 click.", eff=eff_auto.upper(), best=best_mode.upper())
-            auto_badge = tr("hw.mode.badge.working", "✔ Working")
-            auto_state = "ready"
-            auto_install_plan = {
-                **best_plan,
-                "action_label": tr("hw.mode.auto.act_enable_best", "⬇ Enable {short} for AUTO", short=best_info["short_title"]) if best_plan.get("can_install") else "",
-            }
-    else:
-        auto_steps.append({
-            "done": True,
-            "kind": "hw",
-            "label": tr("hw.mode.auto.step_opt", "Optimal accelerator ({best}) is already active", best=best_info["title"]),
-            "detail": tr("hw.mode.auto.step_opt_det", "Nothing extra needs to be installed or reinstalled."),
-        })
-        auto_head = tr("hw.mode.auto.head_opt", "AUTO is active with maximum speed ({eff}).", eff=eff_auto.upper())
-        auto_badge = tr("hw.mode.badge.ready", "✔ Ready")
-        auto_state = "ready"
-        auto_install_plan = {
-            "target_mode": best_mode,
-            "need_ort_pkg": None,
-            "need_cuda_dlls": False,
-            "needs_restart": False,
-            "can_install": False,
-            "action_label": "",
-        }
-
-    modes["auto"] = {
-        "id": "auto",
-        "short_title": tr("hw.mode.auto.short_title", "⚡ Auto"),
-        "title": tr("hw.mode.auto.title", "Auto-select (AUTO)"),
-        "role": tr("hw.mode.auto.role", "Now {eff}", eff=eff_auto.upper()),
-        "hw_supported": True,
-        "is_best": False,
-        "state": auto_state,
-        "badge": auto_badge,
-        "headline": auto_head,
-        "steps": auto_steps,
-        "install_plan": auto_install_plan,
-    }
-
-    concrete_order = ("cuda", "directml", "openvino", "cpu")
-    sup_concrete = [k for k in concrete_order if (modes.get(k) or {}).get("hw_supported")]
-    n_sup = len(sup_concrete)
-
-    for k in concrete_order:
-        m = modes[k]
-        hw_ok = bool(m.get("hw_supported"))
-        st = str(m.get("state") or "unavailable")
-        plan = m.get("install_plan") or {}
-        if not hw_ok:
-            m["speed_rank"] = None
-            m["speed_tile"] = tr("hw.tile.speed.unsupported", "🚫 Not supported")
-            m["support_level"] = "none"
-            m["support_label"] = tr("hw.tile.sup_label.none", "Not supported by this PC")
-            if k == "cuda":
-                m["support_badge"] = tr("hw.tile.sup_badge.no_nv", "✖ No NVIDIA")
-                m["speed_detail"] = tr("hw.tile.cuda.speed_det_unavail", "Unavailable — requires discrete or mobile NVIDIA GPU")
-                m["tile_hint"] = tr("hw.tile.cuda.hint_unavail", "NVIDIA GPUs only")
-                m["pros"] = [
-                    tr("hw.tile.cuda.pro_unavail", "On compatible NVIDIA PCs delivers top AI speed (≈5–15× faster than CPU)"),
-                ]
-                m["cons"] = [
-                    tr("hw.tile.cuda.con_unavail_1", "Not supported on this PC: NVIDIA GPU not detected"),
-                    tr("hw.tile.cuda.con_unavail_2", "Works exclusively with NVIDIA drivers and GPUs"),
-                ]
-            elif k == "directml":
-                m["support_badge"] = tr("hw.tile.sup_badge.no_gpu", "✖ No GPU")
-                m["speed_detail"] = tr("hw.tile.dml.speed_det_unavail", "Unavailable — DirectX 12 GPU not detected")
-                m["tile_hint"] = tr("hw.tile.dml.hint_unavail", "DX12 GPU required")
-                m["pros"] = [
-                    tr("hw.tile.dml.pro_unavail", "On Windows GPUs provides 3–8× speedup without CUDA DLLs"),
-                ]
-                m["cons"] = [
-                    tr("hw.tile.dml.con_unavail", "Not supported on this PC: DirectX 12 graphics adapter not found"),
-                ]
-            else:
-                m["support_badge"] = tr("hw.tile.sup_badge.intel_only", "✖ Intel only")
-                m["speed_detail"] = tr("hw.tile.ov.speed_det_unavail", "Unavailable — CPU/GPU is not Intel")
-                m["tile_hint"] = tr("hw.tile.ov.hint_unavail", "Intel CPU/iGPU only")
-                m["pros"] = [
-                    tr("hw.tile.ov.pro_unavail", "Provides moderate speedup on Intel platforms without a discrete GPU"),
-                ]
-                m["cons"] = [
-                    tr("hw.tile.ov.con_unavail", "Not supported on this PC: detected '{cpu}' (non-Intel)", cpu=cpu_name),
-                ]
-            continue
-
-        rank = sup_concrete.index(k) + 1
-        m["speed_rank"] = rank
-        is_best_m = bool(m.get("is_best"))
-        m["support_level"] = "full" if st == "ready" else ("restart" if st == "restart_required" else "partial")
-
-        if st == "ready":
-            m["support_badge"] = tr("hw.tile.sup_badge.full", "✔ Full support")
-            m["support_label"] = tr("hw.tile.sup_label.full", "Full support — everything installed and ready")
-        elif st == "restart_required":
-            m["support_badge"] = tr("hw.mode.badge.restart", "⚠ Restart")
-            m["support_label"] = tr("hw.tile.sup_label.restart", "All files are on disk — restart the app to activate")
-        elif k == "cuda" and plan.get("need_ort_pkg") and plan.get("need_cuda_dlls"):
-            m["support_badge"] = tr("hw.tile.sup_badge.pkg_cuda", "⚙ Pkg + CUDA")
-            m["support_label"] = tr("hw.tile.sup_label.pkg_cuda", "Hardware supported — need onnxruntime-gpu and CUDA DLLs")
-        elif k == "cuda" and plan.get("need_cuda_dlls"):
-            m["support_badge"] = tr("hw.mode.cuda.badge_add", "⚙ Add CUDA")
-            m["support_label"] = tr("hw.tile.sup_label.add_cuda", "Hardware supported — download CUDA / cuDNN DLLs to ./cuda/")
-        elif plan.get("need_ort_pkg"):
-            m["support_badge"] = tr("hw.tile.sup_badge.need_pkg", "⚙ Need pkg")
-            m["support_label"] = tr("hw.tile.sup_label.need_pkg", "Hardware supported — requires '{pkg}' package", pkg=plan["need_ort_pkg"])
-        else:
-            m["support_badge"] = tr("hw.mode.badge.check", "⚠ Check")
-            m["support_label"] = str(m.get("headline") or tr("hw.tile.sup_label.check_drv", "Requires driver check"))
-
-        if k == "cuda":
-            m["speed_tile"] = tr("hw.tile.speed.fastest", "🏆 #1 Fastest")
-            m["speed_detail"] = tr("hw.tile.cuda.speed_det", "#1 Fastest mode (≈ 5–15× faster than CPU on RTX / GeForce GPU)")
-            m["tile_hint"] = tr("hw.tile.cuda.hint", "+ Max FPS | − CUDA DLLs")
-            m["pros"] = [
-                tr("hw.tile.cuda.pro_1", "Highest frame processing speed on this PC (≈5–15× faster than CPU) and minimal latency"),
-                tr("hw.tile.cuda.pro_2", "Nearly completely offloads CPU when running 2+ cameras and multiple AI modules"),
-            ]
-            m["cons"] = [
-                tr("hw.tile.cuda.con_1", "Works only on NVIDIA GPUs"),
-                (
-                    tr("hw.tile.cuda.con_2_setup", "Requires onnxruntime-gpu and CUDA/cuDNN (~1.5 GB in ./cuda/) — auto-installed on selection")
-                    if st != "ready"
-                    else tr("hw.tile.cuda.con_2_ready", "Uses some VRAM and ~1.5 GB disk space for CUDA/cuDNN DLLs in ./cuda/")
-                ),
-            ]
-        elif k == "directml":
-            m["speed_tile"] = (
-                tr("hw.tile.speed.fastest", "🏆 #1 Fastest")
-                if is_best_m
-                else tr("hw.tile.speed.fast", "⚡ #{rank} Fast", rank=rank)
-            )
-            m["speed_detail"] = (
-                tr("hw.tile.dml.speed_det_best", "#1 Fastest mode on this PC (≈ 3–8× faster than CPU via DirectX 12)")
-                if is_best_m
-                else tr("hw.tile.dml.speed_det_rank", "#{rank} Fast on GPU (≈ 3–8× faster than CPU, ~15–35% slower than CUDA)", rank=rank)
-            )
-            m["tile_hint"] = (
-                tr("hw.tile.dml.hint_nv", "+ No CUDA | − Slower than CUDA")
-                if has_nvidia
-                else tr("hw.tile.dml.hint_other", "+ No CUDA | + Fast GPU")
-            )
-            m["pros"] = [
-                tr("hw.tile.dml.pro_1", "Runs via DirectX 12 on NVIDIA, AMD and Intel GPUs without downloading CUDA DLLs"),
-                tr("hw.tile.dml.pro_2", "Much faster and lighter on CPU than processor-only mode"),
-            ]
-            m["cons"] = [
-                (
-                    tr("hw.tile.dml.con_1_nv", "On NVIDIA GPUs typically ~15–35% slower than CUDA")
-                    if has_nvidia
-                    else tr("hw.tile.dml.con_1_other", "Slightly slower than dedicated CUDA under heavy load")
-                ),
-                (
-                    tr("hw.tile.dml.con_2_setup", "Switches package to 'onnxruntime-directml' (replaces current ORT package; restart required)")
-                    if st != "ready"
-                    else tr("hw.tile.dml.con_2_ready", "Uses shared Windows DirectX 12 pipeline (shares GPU with games or heavy video)")
-                ),
-            ]
-        elif k == "openvino":
-            m["speed_tile"] = (
-                tr("hw.tile.speed.fastest", "🏆 #1 Fastest")
-                if is_best_m
-                else tr("hw.tile.speed.medium", "◐ #{rank} Medium", rank=rank)
-            )
-            m["speed_detail"] = (
-                tr("hw.tile.ov.speed_det_best", "#1 Fastest on this PC (Intel CPU/iGPU optimization — ≈ 1.5–3× faster than plain CPU)")
-                if is_best_m
-                else tr("hw.tile.ov.speed_det_rank", "#{rank} Medium speed (≈ 1.5–3× faster than CPU, much slower than GPU CUDA / DirectML)", rank=rank)
-            )
-            m["tile_hint"] = tr("hw.tile.ov.hint", "+ No dGPU | − Slower than GPU")
-            m["pros"] = [
-                tr("hw.tile.ov.pro_1", "Accelerates models on Intel CPUs and Intel UHD/Iris/Arc integrated graphics without CUDA DLLs"),
-                tr("hw.tile.ov.pro_2", "Lower CPU load compared to standard CPU mode"),
-            ]
-            m["cons"] = [
-                (
-                    tr("hw.tile.ov.con_1_gpu", "Noticeably slower than discrete GPUs via CUDA or DirectML")
-                    if (has_nvidia or has_any_gpu)
-                    else tr("hw.tile.ov.con_1_igpu", "Speed is limited by integrated Intel graphics")
-                ),
-                tr("hw.tile.ov.con_2", "Works only on Intel platforms and requires 'onnxruntime-openvino' package"),
-            ]
-        else:  # cpu
-            m["speed_tile"] = (
-                tr("hw.tile.speed.slowest", "🐢 #{rank} Slowest", rank=rank)
-                if n_sup > 1
-                else tr("hw.tile.speed.base_cpu", "🖥 Base CPU")
-            )
-            m["speed_detail"] = (
-                tr("hw.tile.cpu.speed_det_rank", "#{rank} Slowest mode (baseline 1× speed — significantly behind GPU)", rank=rank)
-                if n_sup > 1
-                else tr("hw.tile.cpu.speed_det_only", "Baseline processor mode (1× — no hardware GPU acceleration on this PC)")
-            )
-            m["tile_hint"] = (
-                tr("hw.tile.cpu.hint_multi", "+ Stable | − 1× slow")
-                if n_sup > 1
-                else tr("hw.tile.cpu.hint_only", "+ Stable | − No GPU")
-            )
-            m["pros"] = [
-                tr("hw.tile.cpu.pro_1", "Maximum compatibility — runs reliably on any PC without GPU drivers"),
-                tr("hw.tile.cpu.pro_2", "Uses zero VRAM; existing GPU packages and CUDA DLLs remain intact on disk"),
-            ]
-            m["cons"] = [
-                (
-                    tr("hw.tile.cpu.con_1_multi", "Slowest processing mode (baseline 1× speed)")
-                    if n_sup > 1
-                    else tr("hw.tile.cpu.con_1_only", "No GPU hardware acceleration on this PC (1× speed)")
-                ),
-                tr("hw.tile.cpu.con_2", "High CPU usage and lower FPS when running several cameras simultaneously"),
-            ]
-
-    eff_info = modes.get(eff_auto) or modes["cpu"]
-    best_info = modes.get(best_mode) or modes["cpu"]
-    eff_rank = eff_info.get("speed_rank") or 1
-    auto_opt = (eff_auto == best_mode and best_info.get("state") == "ready")
-    auto_m = modes["auto"]
-    auto_m["speed_rank"] = eff_rank
-    if auto_opt:
-        if best_mode == "cpu" and n_sup <= 1:
-            auto_m["speed_tile"] = tr("hw.tile.auto.speed_cpu", "→ CPU (base)")
-            auto_m["speed_detail"] = tr("hw.tile.auto.speed_det_cpu", "Running via Processor (CPU) — no hardware GPU detected on this PC")
-            auto_m["support_level"] = "full"
-            auto_m["support_badge"] = tr("hw.tile.sup_badge.full", "✔ Full support")
-            auto_m["support_label"] = tr("hw.tile.auto.sup_lbl_cpu", "Full support (CPU is the only available backend on this PC)")
-            auto_m["tile_hint"] = tr("hw.tile.cpu.hint_only", "+ Stable | − No GPU")
-        else:
-            auto_m["speed_tile"] = f"→ {eff_auto.upper()} (#{eff_rank})"
-            auto_m["speed_detail"] = tr(
-                "hw.tile.auto.speed_det_opt",
-                "Running via #{rank} Fastest ({title}) — maximum performance",
-                rank=eff_rank,
-                title=eff_info["title"],
-            )
-            auto_m["support_level"] = "full"
-            auto_m["support_badge"] = tr("hw.tile.sup_badge.full", "✔ Full support")
-            auto_m["support_label"] = tr("hw.tile.auto.sup_lbl_opt", "Full support — fastest backend for this PC selected automatically")
-            auto_m["tile_hint"] = tr("hw.tile.auto.hint_opt", "+ Picks best GPU")
-    elif auto_m["state"] == "restart_required":
-        auto_m["speed_tile"] = f"→ {eff_auto.upper()} (#{eff_rank})"
-        auto_m["speed_detail"] = tr(
-            "hw.tile.auto.speed_det_restart",
-            "Temporarily {eff} (#{rank}); after restart will switch to {best} (#1)",
-            eff=eff_auto.upper(),
-            rank=eff_rank,
-            best=best_info["title"],
-        )
-        auto_m["support_level"] = "restart"
-        auto_m["support_badge"] = tr("hw.mode.badge.restart", "⚠ Restart")
-        auto_m["support_label"] = tr("hw.tile.auto.sup_lbl_restart", "Optimal mode installed on disk — restart required")
-        auto_m["tile_hint"] = tr("hw.tile.auto.hint_restart", "Restart → {best}", best=best_mode.upper())
-    else:
-        auto_m["speed_tile"] = f"⚠ → {eff_auto.upper()} (#{eff_rank})"
-        auto_m["speed_detail"] = tr(
-            "hw.tile.auto.speed_det_partial",
-            "Currently using {cur} (#{rank}), while faster {best} (#1) is available",
-            cur=eff_info["title"],
-            rank=eff_rank,
-            best=best_info["title"],
-        )
-        auto_m["support_level"] = "partial"
-        auto_m["support_badge"] = tr("hw.tile.auto.sup_badge_cur", "⚡ Now {eff}", eff=eff_auto.upper())
-        auto_m["support_label"] = tr(
-            "hw.tile.auto.sup_lbl_partial",
-            "Running on {eff}; faster {best} is not activated yet",
-            eff=eff_auto.upper(),
-            best=best_mode.upper(),
-        )
-        auto_m["tile_hint"] = tr("hw.tile.auto.hint_partial", "− Can be faster ({best})", best=best_mode.upper())
-    auto_m["pros"] = [
-        tr("hw.tile.auto.pro_1", "Automatically runs the fastest ready accelerator by priority: CUDA → DirectML → OpenVINO → CPU"),
-        tr("hw.tile.auto.pro_2", "Automatically falls back to CPU if the GPU provider is temporarily unavailable"),
-    ]
-    auto_m["cons"] = [
-        (
-            tr("hw.tile.auto.con_opt", "No downsides — already running in the fastest mode for your PC")
-            if auto_opt
-            else tr(
-                "hw.tile.auto.con_partial",
-                "AUTO itself does not download missing libraries — while '{pkg}' is installed, it uses {eff} instead of faster {best}",
-                pkg=ort_pkg,
-                eff=eff_auto.upper(),
-                best=best_mode.upper(),
-            )
-        ),
-    ]
-
-    return {
-        "best_mode": best_mode,
-        "effective_auto_mode": eff_auto,
-        "ort_package": ort_pkg,
-        "ort_loaded_package": ort_loaded_pkg,
-        "ort_restart_required": ort_restart_req,
-        "frozen": ort_frozen,
-        "modes": modes,
-    }
+from scripts.core.hw.ai_mode_assessor import assess_ai_modes  # noqa: E402,F401
 
 
 def ensure_ai_backend_dependencies(
@@ -5051,6 +4242,7 @@ if __name__ == "__main__":
         except Exception:
             target_dir = "."
         hm = HardwareMonitor(target_dir)
+        hm.wait_static_ready(timeout=6.0)
         res = ensure_all_compatible_ort_backends(
             target_dir,
             hw_monitor=hm,
@@ -5065,6 +4257,7 @@ if __name__ == "__main__":
         except Exception:
             target_dir = "."
         hm = HardwareMonitor(target_dir)
+        hm.wait_static_ready(timeout=6.0)
         res = ensure_ai_backend_dependencies(
             target_dir,
             mode="auto",

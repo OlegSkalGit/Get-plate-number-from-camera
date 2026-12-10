@@ -85,6 +85,7 @@ class InferencePool:
         self._module_resources = {}
 
     def configure(self, ai_backend: str = None, ai_threads: int = None, app_context: dict = None):
+        need_gc = False
         with self._lock:
             new_backend = str(ai_backend if ai_backend is not None else self.ai_backend).strip().lower()
             new_threads = max(1, min(8, int(ai_threads if ai_threads is not None else self.ai_threads)))
@@ -110,7 +111,9 @@ class InferencePool:
                 backend_changed = True
 
             if backend_changed:
-                self._module_resources.clear()
+                if self._module_resources:
+                    self._module_resources.clear()
+                    need_gc = True
             elif ctx_changed:
                 for mid in list(self._module_resources.keys()):
                     ent = self.registry.get_module(mid)
@@ -129,8 +132,12 @@ class InferencePool:
                         except Exception as e:
                             print(f"[InferencePool] Помилка on_app_context_changed для '{mid}': {e}")
                             self._module_resources.pop(mid, None)
+                            need_gc = True
                     else:
                         self._module_resources.pop(mid, None)
+                        need_gc = True
+        if need_gc:
+            gc.collect()
 
     def invalidate_module(self, mod_id: str):
         with self._lock:
@@ -226,6 +233,10 @@ class InferencePool:
                     cached_res = cached["res"] if cached is not None else None
                     return getter(copy.deepcopy(self.app_context), cached_res)
         return None
+
+    def get_providers(self) -> list:
+        with self._lock:
+            return list(self.providers)
 
     def get_active_summary(self) -> str:
         with self._lock:

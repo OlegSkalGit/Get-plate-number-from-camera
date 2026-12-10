@@ -68,14 +68,17 @@ echo Початок збірки...
     --clean ^
     --paths "." ^
     --collect-submodules scripts.core ^
+    --collect-submodules scripts.core.hw ^
     --collect-submodules scripts.engine ^
     --collect-submodules scripts.ui ^
+    --collect-submodules scripts.ui.settings ^
     --collect-all onnxruntime ^
     %EXTRA_PYI_ARGS% ^
     --collect-all fast_alpr ^
     --collect-all fast_plate_ocr ^
     --collect-all imageio_ffmpeg ^
     --collect-all av ^
+    --hidden-import sqlite3 ^
     --hidden-import cv2 ^
     --hidden-import numpy ^
     --hidden-import PIL ^
@@ -123,7 +126,9 @@ if exist "ort_backends" (
     if not exist "dist\ANPR_Monitor\ort_backends" mkdir "dist\ANPR_Monitor\ort_backends"
     xcopy /e /y /i "ort_backends\*" "dist\ANPR_Monitor\ort_backends\" >nul
 )
-if exist "config.json" copy /y "config.json" "dist\ANPR_Monitor\config.json" >nul
+if /i "%~1"=="--include-config" (
+    if exist "config.json" copy /y "config.json" "dist\ANPR_Monitor\config.json" >nul
+)
 if exist "README.md" copy /y "README.md" "dist\ANPR_Monitor\" >nul
 
 if exist "build" rd /s /q "build"

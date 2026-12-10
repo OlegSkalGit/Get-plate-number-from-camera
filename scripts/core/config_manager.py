@@ -1,21 +1,37 @@
 import os
+import re
+import sys
 import copy
 import json
 import uuid
 import shutil
 import threading
 import configparser
+from datetime import datetime
 from typing import Optional
 
 from scripts.core.i18n import tr, normalize_language_code, DEFAULT_LANGUAGE
 from scripts.core.security import (
+    AuthRateLimiter,
+    compute_config_integrity_mac,
     create_auth_material,
     decrypt_source,
     encrypt_source,
     is_encrypted_source,
     normalize_auth_cfg,
     verify_and_derive,
+    verify_config_integrity_mac,
 )
+
+_SAFE_UUID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def sanitize_cam_uuid(cam_uuid: str) -> str:
+    """Гарантує безпечний односегментний ідентифікатор папки камери без path traversal."""
+    s = str(cam_uuid or "").strip()
+    if not s or s in (".", "..") or "/" in s or "\\" in s or not _SAFE_UUID_RE.match(s):
+        return str(uuid.uuid4())
+    return s
 
 
 def make_default_camera_modules(registry=None) -> dict:
@@ -44,8 +60,9 @@ def make_camera_entry(
     if not default_name:
         default_name = tr("camera.default_single", "Camera")
 
+    safe_uid = sanitize_cam_uuid(cam_uuid) if cam_uuid else str(uuid.uuid4())
     return {
-        "uuid": str(cam_uuid or uuid.uuid4()),
+        "uuid": safe_uid,
         "name": default_name,
         "enabled": bool(enabled),
         "main_source": str(main_source or "").strip(),
@@ -118,7 +135,7 @@ def make_monitor_entry(
 
 
 def ensure_monitor_hierarchy(cfg: dict) -> dict:
-    """Ensure at least 1 monitor exists and every group/camera belongs to a valid monitor."""
+    """Ensure at least 1 monitor exists and every group/camera belongs to a valid acyclic monitor hierarchy."""
     if not isinstance(cfg, dict):
         return cfg
 
@@ -189,6 +206,18 @@ def ensure_monitor_hierarchy(cfg: dict) -> dict:
         if g["parent_id"] not in group_map or g["parent_id"] == g["id"]:
             g["parent_id"] = ""
 
+    # Break any 2+ node cycles in camera_groups parent_id chains
+    for g in norm_groups:
+        visited = {g["id"]}
+        cur = g
+        while cur["parent_id"]:
+            pid = cur["parent_id"]
+            if pid in visited or pid not in group_map:
+                cur["parent_id"] = ""
+                break
+            visited.add(pid)
+            cur = group_map[pid]
+
     # Resolve monitor_id for groups via parent chain, falling back to default_mid
     def _resolve_group_monitor(gid: str, visited: Optional[set] = None) -> str:
         if visited is None:
@@ -254,12 +283,17 @@ SETTINGS_HELP = {
     "general.operation_mode": (
         "System Operation Mode\n"
         "• server (Server Mode) — all options, archive, video recording, saving plate/face/people snapshots, face DB updates, and auto-cleanup are enabled.\n"
-        "• operator (Operator Mode, requires an access password) — full live viewing and on-screen AI analysis (plates, recognizing already known faces, people/vehicles) WITHOUT any disk writes (recording, screenshots, auto-registering faces, cleanup, and window position auto-save are disabled). In Operator Mode, the main window top bar shows the Settings button (plus page buttons when multiple pages exist); secondary monitor grids show the top bar only when multiple pages exist (page buttons only); in single-camera detail view, the top bar and detection frames are hidden."
+        "• operator (Operator Mode, requires an access password) — full live viewing and on-screen AI analysis (plates, recognizing already known faces, people/vehicles) WITHOUT any disk writes (recording, screenshots, auto-registering faces, cleanup, and window position auto-save are disabled)."
     ),
     "general.archive_root": (
         "Archive Root Folder\n"
         "Disk directory (a spacious or fast drive is recommended for the video archive) "
         "where per-camera folders (<UUID>/<module>) and the shared faces database (faces_db/faces.txt) are stored."
+    ),
+    "general.min_free_disk_gb": (
+        "Minimum Free Disk Space (GB)\n"
+        "Automatic disk protection: if free space on the archive drive drops below this threshold (0 = disabled), "
+        "oldest archive files are pruned automatically to prevent disk exhaustion."
     ),
     "general.autostart_os_and_play": (
         "Windows Autostart & Automatic Monitoring\n"
@@ -352,9 +386,11 @@ class ConfigManager:
         self._version = 0
         self._fast_cache_ver = -1
         self._fast_cache_snap = None
+        self._cached_default_ai_backend = None
         self._auth_cfg = {"enabled": False}
         self._enc_key = None
         self._is_locked = False
+        self._rate_limiter = AuthRateLimiter()
         self.is_first_run = (not os.path.exists(self.config_json_path)) and (not os.path.exists(self.legacy_ini_path))
         self.data = self._load_or_migrate()
 
@@ -364,27 +400,45 @@ class ConfigManager:
         return {}
 
     def _detect_default_ai_backend(self) -> str:
-        try:
-            import onnxruntime as ort
-            provs = set(ort.get_available_providers() or [])
-            if "CUDAExecutionProvider" in provs:
-                return "cuda"
-            if "DmlExecutionProvider" in provs:
-                return "directml"
-            if "OpenVINOExecutionProvider" in provs:
-                return "openvino"
-        except Exception:
-            pass
-        return "cpu"
+        """
+        Визначає типовий AI-бекенд без передчасного `import onnxruntime`,
+        щоб не фіксувати ORT до вибору ізольованого бекенду з ort_backends/.
+        """
+        if self._cached_default_ai_backend is not None:
+            return self._cached_default_ai_backend
+        backend = "cpu"
+        ort = sys.modules.get("onnxruntime")
+        if ort is not None:
+            try:
+                provs = set(ort.get_available_providers() or [])
+                if "CUDAExecutionProvider" in provs:
+                    backend = "cuda"
+                elif "DmlExecutionProvider" in provs:
+                    backend = "directml"
+                elif "OpenVINOExecutionProvider" in provs:
+                    backend = "openvino"
+            except Exception:
+                backend = "cpu"
+        else:
+            # Перевіряємо наявність підготовлених ізольованих бекендів на диску без імпорту ORT
+            ort_root = os.path.join(self.base_dir, "ort_backends")
+            for cand in ("cuda", "directml", "openvino"):
+                if os.path.isdir(os.path.join(ort_root, cand, "onnxruntime")):
+                    backend = "auto"
+                    break
+        self._cached_default_ai_backend = backend
+        return backend
 
-    def _make_defaults(self) -> dict:
+    def _make_defaults(self, detect_backend: bool = True) -> dict:
         reg_mods = self._get_registry_default_modules()
+        ai_backend = self._detect_default_ai_backend() if detect_backend else "cpu"
         return {
             "version": 2,
             "general": {
                 "language": DEFAULT_LANGUAGE,
                 "operation_mode": "server",
                 "archive_root": os.path.join(self.base_dir, "archive"),
+                "min_free_disk_gb": 2.0,
                 "autostart_os_and_play": False,
                 "kiosk_mode": False,
                 "auth": {"enabled": False},
@@ -409,7 +463,7 @@ class ConfigManager:
                 "show_fps": True,
             },
             "hardware": {
-                "ai_backend": self._detect_default_ai_backend(),
+                "ai_backend": ai_backend,
                 "ai_threads": 2,
                 "ai_max_fps_per_cam": 8.0,
                 "video_decode_mode": "cpu",
@@ -560,18 +614,26 @@ class ConfigManager:
                 pass
         return cfg
 
-    def _normalize_loaded_config(self, raw: dict) -> dict:
-        defaults = self._make_defaults()
+    def _normalize_loaded_config(self, raw: dict, auth_override: dict = None) -> dict:
+        has_hw_backend = isinstance((raw or {}).get("hardware"), dict) and bool((raw.get("hardware") or {}).get("ai_backend"))
+        defaults = self._make_defaults(detect_backend=not has_hw_backend)
         reg_mods = self._get_registry_default_modules()
         cfg = _deep_merge(defaults, raw)
         gen = cfg.setdefault("general", {})
         raw_lang = normalize_language_code(gen.get("language")) or DEFAULT_LANGUAGE
         gen["language"] = raw_lang
-        gen["auth"] = normalize_auth_cfg(gen.get("auth"))
+        if auth_override is not None:
+            gen["auth"] = normalize_auth_cfg(auth_override)
+        else:
+            gen["auth"] = normalize_auth_cfg(gen.get("auth"))
         raw_mode = str(gen.get("operation_mode", "server") or "server").strip().lower()
         gen["operation_mode"] = "operator" if (raw_mode == "operator" and bool(gen["auth"].get("enabled", False))) else "server"
         if not gen.get("archive_root"):
             gen["archive_root"] = defaults["general"]["archive_root"]
+        try:
+            gen["min_free_disk_gb"] = max(0.0, float(gen.get("min_free_disk_gb", 2.0)))
+        except Exception:
+            gen["min_free_disk_gb"] = 2.0
 
         # default_camera_modules: зливаємо схеми активних модулів і зберігаємо невідомі/тимчасово вимкнені
         raw_tpl_mods = (raw or {}).get("default_camera_modules") or {}
@@ -582,8 +644,9 @@ class ConfigManager:
         for idx, c in enumerate(cfg.get("cameras") or []):
             if not isinstance(c, dict):
                 continue
-            uid = str(c.get("uuid") or "").strip()
-            if not uid or uid in seen_uuids:
+            raw_uid = str(c.get("uuid") or "").strip()
+            uid = sanitize_cam_uuid(raw_uid) if raw_uid else str(uuid.uuid4())
+            if uid in seen_uuids:
                 uid = str(uuid.uuid4())
             seen_uuids.add(uid)
 
@@ -626,22 +689,41 @@ class ConfigManager:
             if self._is_locked:
                 return False
             before = json.dumps(self.data, sort_keys=True, ensure_ascii=False)
-            norm = self._normalize_loaded_config(self.data)
-            norm.setdefault("general", {})["auth"] = copy.deepcopy(self._auth_cfg)
+            norm = self._normalize_loaded_config(self.data, auth_override=self._auth_cfg)
             after = json.dumps(norm, sort_keys=True, ensure_ascii=False)
             if after != before:
-                self.data = norm
-                self._version += 1
-                if not self._is_operator_mode_locked():
-                    self._save_dict_atomic(norm)
+                old_data = self.data
+                old_ver = self._version
+                try:
+                    self.data = norm
+                    self._version += 1
+                    if not self._is_operator_mode_locked():
+                        self._save_dict_atomic(norm)
+                except Exception:
+                    self.data = old_data
+                    self._version = old_ver
+                    raise
                 return True
             return False
+
+    def _backup_corrupt_config(self):
+        if not os.path.exists(self.config_json_path):
+            return
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        bak_path = f"{self.config_json_path}.corrupt.{stamp}"
+        try:
+            shutil.copy2(self.config_json_path, bak_path)
+            print(f"[ConfigManager] Пошкоджений config.json збережено у резервну копію: {bak_path}")
+        except Exception as e:
+            print(f"[ConfigManager] Не вдалося створити резервну копію config.json: {e}")
 
     def _load_or_migrate(self) -> dict:
         if os.path.exists(self.config_json_path):
             try:
                 with open(self.config_json_path, "r", encoding="utf-8-sig") as f:
                     raw = json.load(f)
+                if not isinstance(raw, dict):
+                    raise ValueError("config.json root must be a JSON object")
                 norm = self._normalize_loaded_config(raw)
                 auth_cfg = normalize_auth_cfg((norm.get("general") or {}).get("auth"))
                 norm.setdefault("general", {})["auth"] = copy.deepcopy(auth_cfg)
@@ -650,7 +732,8 @@ class ConfigManager:
                 self._is_locked = bool(auth_cfg.get("enabled", False))
                 return norm
             except Exception as e:
-                print(f"[ConfigManager] Помилка читання config.json ({e}), перестворення...")
+                print(f"[ConfigManager] Помилка читання config.json ({e}), створення резервної копії та перестворення...")
+                self._backup_corrupt_config()
 
         self._auth_cfg = {"enabled": False}
         self._enc_key = None
@@ -661,22 +744,24 @@ class ConfigManager:
         self._save_dict_atomic(cfg)
         return cfg
 
-    def _format_source_for_disk_locked(self, raw_src: str) -> str:
+    def _format_source_for_disk_locked(self, raw_src: str, context: str = "") -> str:
         s = str(raw_src or "").strip()
         if not s:
             return ""
         if self._auth_cfg.get("enabled"):
             if self._enc_key is None or self._is_locked:
                 raise PermissionError("Encryption key unavailable while configuration is locked")
-            return encrypt_source(s, self._enc_key)
+            return encrypt_source(s, self._enc_key, context=context)
         return s
 
-    def format_source_for_disk(self, raw_src: str) -> str:
+    def format_source_for_disk(self, raw_src: str, context: str = "") -> str:
         with self._lock:
-            return self._format_source_for_disk_locked(raw_src)
+            return self._format_source_for_disk_locked(raw_src, context=context)
 
-    def _sync_camera_meta_files_locked(self):
-        if self._is_locked or self._is_operator_mode_locked():
+    def _sync_camera_meta_files_locked(self, force: bool = False):
+        if self._is_locked:
+            return
+        if not force and self._is_operator_mode_locked():
             return
         arch_root = os.path.abspath(
             (self.data.get("general") or {}).get("archive_root")
@@ -685,15 +770,13 @@ class ConfigManager:
         for cam in self.data.get("cameras") or []:
             if not isinstance(cam, dict):
                 continue
-            uid = str(cam.get("uuid") or "").strip()
-            if not uid:
-                continue
+            uid = sanitize_cam_uuid(cam.get("uuid") or "")
             meta_path = os.path.join(arch_root, "cameras", uid, "camera_info.txt")
             if not os.path.isfile(meta_path):
                 continue
             try:
-                main_disk = self._format_source_for_disk_locked(cam.get("main_source", ""))
-                sub_disk = self._format_source_for_disk_locked(cam.get("sub_source", ""))
+                main_disk = self._format_source_for_disk_locked(cam.get("main_source", ""), context=f"{uid}:main_source")
+                sub_disk = self._format_source_for_disk_locked(cam.get("sub_source", ""), context=f"{uid}:sub_source")
                 with open(meta_path, "w", encoding="utf-8") as f:
                     f.write(f"UUID: {uid}\n")
                     f.write(f"Name: {cam.get('name', '')}\n")
@@ -707,26 +790,46 @@ class ConfigManager:
             raise PermissionError("Refusing to write locked configuration to disk")
 
         disk_cfg = copy.deepcopy(cfg_dict)
-        disk_cfg.setdefault("general", {})["auth"] = copy.deepcopy(self._auth_cfg)
+        auth_for_disk = copy.deepcopy(self._auth_cfg)
+        auth_for_disk.pop("cfg_mac", None)
+        disk_cfg.setdefault("general", {})["auth"] = auth_for_disk
+
         if self._auth_cfg.get("enabled"):
             if self._enc_key is None:
                 raise RuntimeError("Encryption key missing while password protection is enabled")
             for cam in disk_cfg.get("cameras") or []:
                 if not isinstance(cam, dict):
                     continue
+                uid = str(cam.get("uuid") or "").strip()
                 for field in ("main_source", "sub_source"):
                     val = str(cam.get(field) or "").strip()
-                    cam[field] = encrypt_source(val, self._enc_key) if val else ""
+                    cam[field] = encrypt_source(val, self._enc_key, context=f"{uid}:{field}") if val else ""
+            cfg_mac = compute_config_integrity_mac(disk_cfg, self._enc_key)
+            disk_cfg["general"]["auth"]["cfg_mac"] = cfg_mac
+            self._auth_cfg["cfg_mac"] = cfg_mac
 
-        tmp_path = f"{self.config_json_path}.tmp"
-        with open(tmp_path, "w", encoding="utf-8", newline="\n") as f:
-            json.dump(disk_cfg, f, ensure_ascii=False, indent=2)
-            f.flush()
+        tmp_path = f"{self.config_json_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            with open(tmp_path, "w", encoding="utf-8", newline="\n") as f:
+                json.dump(disk_cfg, f, ensure_ascii=False, indent=2)
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except Exception:
+                    pass
+            if os.name != "nt":
+                try:
+                    os.chmod(tmp_path, 0o600)
+                except Exception:
+                    pass
+            os.replace(tmp_path, self.config_json_path)
+        except Exception:
             try:
-                os.fsync(f.fileno())
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
             except Exception:
                 pass
-        os.replace(tmp_path, self.config_json_path)
+            raise
 
     def has_password(self) -> bool:
         with self._lock:
@@ -736,34 +839,58 @@ class ConfigManager:
         with self._lock:
             return bool(self._is_locked)
 
+    def get_rate_limit_wait(self) -> float:
+        allowed, wait_sec = self._rate_limiter.check_allowed()
+        return 0.0 if allowed else wait_sec
+
     def verify_password(self, password: str) -> bool:
+        allowed, _ = self._rate_limiter.check_allowed()
+        if not allowed:
+            return False
         with self._lock:
             if not (self._auth_cfg or {}).get("enabled", False):
                 return False
-            ok, _ = verify_and_derive(password, self._auth_cfg)
-            return bool(ok)
+            auth_snap = copy.deepcopy(self._auth_cfg)
+        ok, _ = verify_and_derive(password, auth_snap)
+        if ok:
+            self._rate_limiter.record_success()
+            return True
+        self._rate_limiter.record_failure()
+        return False
 
     def unlock_with_error(self, password: str) -> tuple[bool, str]:
+        allowed, _ = self._rate_limiter.check_allowed()
+        if not allowed:
+            return False, "rate_limited"
         with self._lock:
             if not (self._auth_cfg or {}).get("enabled", False):
                 self._is_locked = False
                 return True, ""
-            ok, enc_key = verify_and_derive(password, self._auth_cfg)
-            if not ok or enc_key is None:
-                return False, "wrong_password"
+            auth_snap = copy.deepcopy(self._auth_cfg)
+
+        ok, enc_key = verify_and_derive(password, auth_snap)
+        if not ok or enc_key is None:
+            self._rate_limiter.record_failure()
+            return False, "wrong_password"
+
+        with self._lock:
+            if not verify_config_integrity_mac(self.data, enc_key):
+                return False, "corrupt_data"
 
             decrypted_data = copy.deepcopy(self.data)
             for cam in decrypted_data.get("cameras") or []:
                 if not isinstance(cam, dict):
                     continue
+                uid = str(cam.get("uuid") or "").strip()
                 for field in ("main_source", "sub_source"):
                     raw_val = str(cam.get(field) or "").strip()
                     if raw_val and is_encrypted_source(raw_val):
                         try:
-                            cam[field] = decrypt_source(raw_val, enc_key)
+                            cam[field] = decrypt_source(raw_val, enc_key, context=f"{uid}:{field}")
                         except Exception:
                             return False, "corrupt_data"
 
+            self._rate_limiter.record_success()
             self.data = decrypted_data
             self._enc_key = enc_key
             self._is_locked = False
@@ -775,13 +902,13 @@ class ConfigManager:
         return ok
 
     def set_password(self, new_password: str):
+        new_auth, new_key = create_auth_material(new_password)
         with self._lock:
             if self._is_locked:
                 raise PermissionError("Configuration is locked")
             if (self._auth_cfg or {}).get("enabled", False):
                 raise ValueError("Password is already set; use change_password()")
 
-            new_auth, new_key = create_auth_material(new_password)
             old_auth = copy.deepcopy(self._auth_cfg)
             old_key = self._enc_key
             old_data_auth = copy.deepcopy((self.data.get("general") or {}).get("auth"))
@@ -790,6 +917,7 @@ class ConfigManager:
                 self._enc_key = new_key
                 self.data.setdefault("general", {})["auth"] = copy.deepcopy(new_auth)
                 self._save_dict_atomic(self.data)
+                self.data["general"]["auth"] = copy.deepcopy(self._auth_cfg)
                 self._version += 1
             except Exception:
                 self._auth_cfg = old_auth
@@ -797,19 +925,27 @@ class ConfigManager:
                 if old_data_auth is not None:
                     self.data.setdefault("general", {})["auth"] = old_data_auth
                 raise
-            self._sync_camera_meta_files_locked()
+            self._sync_camera_meta_files_locked(force=True)
 
     def change_password(self, current_password: str, new_password: str) -> bool:
+        allowed, _ = self._rate_limiter.check_allowed()
+        if not allowed:
+            return False
         with self._lock:
             if self._is_locked:
                 raise PermissionError("Configuration is locked")
             if not (self._auth_cfg or {}).get("enabled", False):
                 raise ValueError("Password is not set")
-            ok, _ = verify_and_derive(current_password, self._auth_cfg)
-            if not ok:
-                return False
+            auth_snap = copy.deepcopy(self._auth_cfg)
 
-            new_auth, new_key = create_auth_material(new_password)
+        ok, _ = verify_and_derive(current_password, auth_snap)
+        if not ok:
+            self._rate_limiter.record_failure()
+            return False
+        self._rate_limiter.record_success()
+
+        new_auth, new_key = create_auth_material(new_password)
+        with self._lock:
             old_auth = copy.deepcopy(self._auth_cfg)
             old_key = self._enc_key
             old_data_auth = copy.deepcopy((self.data.get("general") or {}).get("auth"))
@@ -818,6 +954,7 @@ class ConfigManager:
                 self._enc_key = new_key
                 self.data.setdefault("general", {})["auth"] = copy.deepcopy(new_auth)
                 self._save_dict_atomic(self.data)
+                self.data["general"]["auth"] = copy.deepcopy(self._auth_cfg)
                 self._version += 1
             except Exception:
                 self._auth_cfg = old_auth
@@ -825,19 +962,27 @@ class ConfigManager:
                 if old_data_auth is not None:
                     self.data.setdefault("general", {})["auth"] = old_data_auth
                 raise
-            self._sync_camera_meta_files_locked()
+            self._sync_camera_meta_files_locked(force=True)
             return True
 
     def remove_password(self, current_password: str) -> bool:
+        allowed, _ = self._rate_limiter.check_allowed()
+        if not allowed:
+            return False
         with self._lock:
             if self._is_locked:
                 raise PermissionError("Configuration is locked")
             if not (self._auth_cfg or {}).get("enabled", False):
                 return True
-            ok, _ = verify_and_derive(current_password, self._auth_cfg)
-            if not ok:
-                return False
+            auth_snap = copy.deepcopy(self._auth_cfg)
 
+        ok, _ = verify_and_derive(current_password, auth_snap)
+        if not ok:
+            self._rate_limiter.record_failure()
+            return False
+        self._rate_limiter.record_success()
+
+        with self._lock:
             old_auth = copy.deepcopy(self._auth_cfg)
             old_key = self._enc_key
             old_data_auth = copy.deepcopy((self.data.get("general") or {}).get("auth"))
@@ -856,7 +1001,7 @@ class ConfigManager:
                     self.data.setdefault("general", {})["auth"] = old_data_auth
                 self.data.setdefault("general", {})["operation_mode"] = old_op_mode
                 raise
-            self._sync_camera_meta_files_locked()
+            self._sync_camera_meta_files_locked(force=True)
             return True
 
     def get_snapshot(self) -> dict:
@@ -871,22 +1016,41 @@ class ConfigManager:
                 self._fast_cache_ver = self._version
             return self._fast_cache_snap
 
+    def get_version(self) -> int:
+        with self._lock:
+            return self._version
+
     def save_data(self, new_data: dict):
         with self._lock:
             if self._is_locked:
                 raise PermissionError("Configuration is locked")
-            norm = self._normalize_loaded_config(new_data)
-            norm.setdefault("general", {})["auth"] = copy.deepcopy(self._auth_cfg)
-            self.data = norm
-            self._version += 1
-            self._save_dict_atomic(norm)
+            # Нормалізуємо з урахуванням авторитетного self._auth_cfg,
+            # щоб operation_mode='operator' завжди узгоджувався з реальним станом пароля
+            norm = self._normalize_loaded_config(new_data, auth_override=self._auth_cfg)
+            old_data = self.data
+            old_ver = self._version
+            try:
+                self.data = norm
+                self._save_dict_atomic(norm)
+                self.data.setdefault("general", {})["auth"] = copy.deepcopy(self._auth_cfg)
+                self._version += 1
+            except Exception:
+                self.data = old_data
+                self._version = old_ver
+                raise
+            self._sync_camera_meta_files_locked()
 
     def save(self):
         with self._lock:
             if self._is_locked:
                 raise PermissionError("Configuration is locked")
-            self._version += 1
-            self._save_dict_atomic(self.data)
+            old_ver = self._version
+            try:
+                self._save_dict_atomic(self.data)
+                self._version += 1
+            except Exception:
+                self._version = old_ver
+                raise
 
     def get_language(self) -> str:
         with self._lock:
@@ -898,9 +1062,17 @@ class ConfigManager:
         with self._lock:
             if self._is_locked:
                 raise PermissionError("Configuration is locked")
-            self.data.setdefault("general", {})["language"] = norm
-            self._version += 1
-            self._save_dict_atomic(self.data)
+            old_lang = (self.data.get("general") or {}).get("language", DEFAULT_LANGUAGE)
+            old_ver = self._version
+            try:
+                self.data.setdefault("general", {})["language"] = norm
+                self._version += 1
+                if not self._is_operator_mode_locked():
+                    self._save_dict_atomic(self.data)
+            except Exception:
+                self.data.setdefault("general", {})["language"] = old_lang
+                self._version = old_ver
+                raise
         return norm
 
     def _is_operator_mode_locked(self) -> bool:
@@ -921,6 +1093,13 @@ class ConfigManager:
         with self._lock:
             root = self.data.get("general", {}).get("archive_root") or os.path.join(self.base_dir, "archive")
             return os.path.abspath(root)
+
+    def get_min_free_disk_gb(self) -> float:
+        with self._lock:
+            try:
+                return max(0.0, float((self.data.get("general") or {}).get("min_free_disk_gb", 2.0)))
+            except Exception:
+                return 2.0
 
     def get_faces_db_path(self, create: bool = None) -> str:
         with self._lock:
@@ -947,7 +1126,15 @@ class ConfigManager:
         return os.path.join(db_dir, "plates.json")
 
     def get_camera_archive_dir(self, cam_uuid: str) -> str:
-        return os.path.join(self.get_archive_root(), "cameras", str(cam_uuid))
+        cams_root = os.path.abspath(os.path.join(self.get_archive_root(), "cameras"))
+        safe_uid = sanitize_cam_uuid(cam_uuid)
+        target = os.path.abspath(os.path.join(cams_root, safe_uid))
+        try:
+            if os.path.commonpath([cams_root, target]) != cams_root:
+                raise ValueError(f"Invalid camera UUID path: {cam_uuid!r}")
+        except ValueError:
+            raise ValueError(f"Invalid camera UUID path: {cam_uuid!r}")
+        return target
 
     def get_cameras(self):
         with self._lock:
@@ -968,9 +1155,20 @@ class ConfigManager:
         with self._lock:
             if self._is_locked or self._is_operator_mode_locked():
                 return
-            self.data.setdefault("windows", {})[win_key] = copy.deepcopy(geom)
-            self._version += 1
-            self._save_dict_atomic(self.data)
+            wins = self.data.setdefault("windows", {})
+            old_geom = copy.deepcopy(wins.get(win_key))
+            old_ver = self._version
+            try:
+                wins[win_key] = copy.deepcopy(geom)
+                self._save_dict_atomic(self.data)
+                self._version += 1
+            except Exception:
+                if old_geom is None:
+                    wins.pop(win_key, None)
+                else:
+                    wins[win_key] = old_geom
+                self._version = old_ver
+                raise
 
     def get_monitor_window_geometry(self, mon_id: str) -> dict:
         with self._lock:
@@ -985,9 +1183,16 @@ class ConfigManager:
                 return
             for m in self.data.get("camera_monitors", []):
                 if isinstance(m, dict) and str(m.get("id")) == str(mon_id):
-                    m["window"] = copy.deepcopy(geom)
-                    self._version += 1
-                    self._save_dict_atomic(self.data)
+                    old_geom = copy.deepcopy(m.get("window"))
+                    old_ver = self._version
+                    try:
+                        m["window"] = copy.deepcopy(geom)
+                        self._save_dict_atomic(self.data)
+                        self._version += 1
+                    except Exception:
+                        m["window"] = old_geom
+                        self._version = old_ver
+                        raise
                     return
 
     def get_camera_window_geometry(self, cam_uuid: str, kind: str = "window") -> dict:
@@ -1003,9 +1208,16 @@ class ConfigManager:
                 return
             for c in self.data.get("cameras", []):
                 if c.get("uuid") == cam_uuid:
-                    c[kind] = copy.deepcopy(geom)
-                    self._version += 1
-                    self._save_dict_atomic(self.data)
+                    old_geom = copy.deepcopy(c.get(kind))
+                    old_ver = self._version
+                    try:
+                        c[kind] = copy.deepcopy(geom)
+                        self._save_dict_atomic(self.data)
+                        self._version += 1
+                    except Exception:
+                        c[kind] = old_geom
+                        self._version = old_ver
+                        raise
                     return
 
     @staticmethod

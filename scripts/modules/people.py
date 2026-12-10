@@ -98,12 +98,25 @@ def ensure_resources(base_dir: str = "", download: bool = True, progress_cb=None
     }
 
 
-def async_write_image(path, img):
-    """Асинхронний запис зображення на диск через спільний обмежений пул."""
+def async_write_image(path, img, on_written=None):
+    """Unicode-безпечний асинхронний запис зображення на диск через cv2.imencode."""
     def _worker():
         try:
-            if cv2 is not None and img is not None:
-                cv2.imwrite(path, img)
+            if cv2 is None or img is None:
+                return
+            ext = os.path.splitext(path)[1] or ".jpg"
+            ok, buf = cv2.imencode(ext, img)
+            if not ok or buf is None:
+                print(f"[Помилка кодування скріншота]: {path}")
+                return
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(buf.tobytes())
+            if callable(on_written):
+                try:
+                    on_written()
+                except Exception:
+                    pass
         except Exception as e:
             print(f"[Помилка запису скріншота]: {e}")
     submit_io(_worker)
@@ -225,7 +238,10 @@ class PersonDetector:
         person_hint = bool(np.any(preds[4, :] >= raw_person_hint_thresh))
 
         target_classes = ALL_TARGET_CLASSES if use_vehicles else PERSON_CLASSES
-        target_rows = [4 + c for c in target_classes]
+        target_rows = [4 + c for c in target_classes if (4 + c) < preds.shape[0]]
+        if not target_rows:
+            return [], person_hint
+        valid_target_classes = [r - 4 for r in target_rows]
         class_scores = preds[target_rows, :]
         max_scores = np.max(class_scores, axis=0)
         best_class_indices = np.argmax(class_scores, axis=0)
@@ -263,9 +279,10 @@ class PersonDetector:
         bw_k = box_w[keep]
         bh_k = box_h[keep]
         scores_k = valid_scores[keep]
-        cls_arr = np.asarray([target_classes[i] for i in valid_class_indices[keep]], dtype=np.int32)
+        cls_arr = np.asarray([valid_target_classes[i] for i in valid_class_indices[keep]], dtype=np.int32)
 
-        offsets = cls_arr * 4096
+        nms_stride = max(int(w_orig), int(h_orig), 4096) + 1024
+        offsets = cls_arr * nms_stride
         boxes_for_nms = np.column_stack((ox1_k + offsets, oy1_k + offsets, bw_k, bh_k)).tolist()
         scores_list = scores_k.astype(np.float64).tolist()
 
@@ -312,8 +329,10 @@ class PersonDetector:
         raw_person_hint_thresh: float = 0.12,
     ):
         n = len(frames)
-        if n == 0 or cv2 is None:
+        if n == 0:
             return [], []
+        if cv2 is None:
+            return [[] for _ in range(n)], [True] * n
         if isinstance(conf_threshs, (int, float)):
             thresh_list = [float(conf_threshs)] * n
         else:
@@ -448,6 +467,41 @@ class PersonEngine:
             self.detector = PersonDetector(model_path, detect_vehicles=self.detect_vehicles, providers=providers)
 
         self.last_shot_time = 0.0
+        self._last_saved_path = ""
+        self._prev_vehicle_boxes = []
+
+    @staticmethod
+    def _box_iou(a, b) -> float:
+        ax1, ay1, ax2, ay2 = a
+        bx1, by1, bx2, by2 = b
+        ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+        ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+        iw, ih = max(0, ix2 - ix1), max(0, iy2 - iy1)
+        inter = iw * ih
+        if inter <= 0:
+            return 0.0
+        area_a = max(1, (ax2 - ax1) * (ay2 - ay1))
+        area_b = max(1, (bx2 - bx1) * (by2 - by1))
+        return inter / float(area_a + area_b - inter)
+
+    def _is_static_parked_vehicles_only(self, detections: list) -> bool:
+        """True, якщо в кадрі лише нерухомий транспорт (без людей) і позиції не змінилися."""
+        if not detections:
+            self._prev_vehicle_boxes = []
+            return False
+        has_person = any(int(d.get("class_id", -1)) == 0 for d in detections)
+        veh_boxes = [d["box"] for d in detections if int(d.get("class_id", -1)) != 0]
+        if has_person or not veh_boxes:
+            self._prev_vehicle_boxes = veh_boxes
+            return False
+        prev = self._prev_vehicle_boxes
+        self._prev_vehicle_boxes = veh_boxes
+        if not prev or len(prev) != len(veh_boxes):
+            return False
+        for vb in veh_boxes:
+            if not any(self._box_iou(vb, pb) >= 0.85 for pb in prev):
+                return False
+        return True
 
     def _reload_params(self):
         self.allow_disk_write = _parse_allow_disk_write(self.config)
@@ -478,14 +532,17 @@ class PersonEngine:
 
     def _handle_detections(self, frame: np.ndarray, detections: list, frame_ts: float = None):
         if not detections:
-            return []
+            with self._state_lock:
+                self._prev_vehicle_boxes = []
+            return [], False
 
         now = time.time()
         should_save = False
         with self._state_lock:
+            static_only = self._is_static_parked_vehicles_only(detections)
             allow_write = self.allow_disk_write
             interval = self.interval_sec
-            if allow_write and (now - self.last_shot_time) >= interval:
+            if allow_write and (not static_only) and (now - self.last_shot_time) >= interval:
                 self.last_shot_time = now
                 should_save = True
 
@@ -493,7 +550,7 @@ class PersonEngine:
             self._save_screenshot(frame, detections, frame_ts=frame_ts)
 
         display_boxes = [(det["box"], int(round(det["conf"] * 100)), det.get("label", "Person")) for det in detections]
-        return display_boxes
+        return display_boxes, static_only
 
     def process_frame(self, frame: np.ndarray, frame_ts: float = None):
         if frame is None or frame.size == 0:
@@ -501,9 +558,11 @@ class PersonEngine:
         with self._state_lock:
             conf_t = self.conf_thresh
             det_veh = self.detect_vehicles
+            det_ref = self.detector
 
-        detections = self.detector.predict(frame, conf_thresh=conf_t, detect_vehicles=det_veh)
-        return self._handle_detections(frame, detections, frame_ts=frame_ts)
+        detections = det_ref.predict(frame, conf_thresh=conf_t, detect_vehicles=det_veh)
+        boxes, _static = self._handle_detections(frame, detections, frame_ts=frame_ts)
+        return boxes
 
     def _save_screenshot(self, frame: np.ndarray, detections: list, frame_ts: float = None):
         if not self.allow_disk_write:
@@ -526,14 +585,22 @@ class PersonEngine:
 
         filename = f"{time_prefix}_{slug_label}.jpg"
         full_path = os.path.join(day_dir, filename)
-
-        async_write_image(full_path, frame)
+        idx = 1
+        with self._state_lock:
+            while os.path.exists(full_path) or full_path == self._last_saved_path:
+                full_path = os.path.join(day_dir, f"{time_prefix}_{idx}_{slug_label}.jpg")
+                idx += 1
+            self._last_saved_path = full_path
 
         time_display = ev_dt.strftime("%H:%M:%S")
-        print(f"[ФІКСАЦІЯ ОБ'ЄКТА ({summary_label})] Збережено скріншот: {full_path}")
+        cb = self.on_saved_callback
 
-        if self.on_saved_callback:
-            self.on_saved_callback(day_folder, time_display, summary_label, full_path)
+        def _after_write():
+            print(f"[ФІКСАЦІЯ ОБ'ЄКТА ({summary_label})] Збережено скріншот: {full_path}")
+            if cb:
+                cb(day_folder, time_display, summary_label, full_path)
+
+        async_write_image(full_path, frame, on_written=_after_write)
 
 
 # ------------------------------------------------------------------
@@ -566,15 +633,21 @@ def _update_engine_config(engine, flat_cfg, source=None, shared_resources=None, 
     if engine is None:
         return
     if isinstance(shared_resources, dict) and shared_resources.get("detector") is not None:
-        engine.detector = shared_resources["detector"]
+        with engine._state_lock:
+            engine.detector = shared_resources["detector"]
     cfg_copy = _merge_runtime_write_cfg(flat_cfg, app_context)
     engine.update_config(cfg_copy)
 
 
 def _process_and_pack(engine, frame, prev_state=None, meta=None):
     frame_ts = meta.get("frame_ts") if isinstance(meta, dict) else None
-    boxes = engine.process_frame(frame, frame_ts=frame_ts)
-    return {"boxes": boxes}
+    with engine._state_lock:
+        conf_t = engine.conf_thresh
+        det_veh = engine.detect_vehicles
+        det_ref = engine.detector
+    dets = det_ref.predict(frame, conf_thresh=conf_t, detect_vehicles=det_veh)
+    boxes, static_only = engine._handle_detections(frame, dets, frame_ts=frame_ts)
+    return {"boxes": boxes, "static_only": static_only}
 
 
 def _process_batch_and_pack(items: list, shared_resources=None) -> list:
@@ -628,8 +701,8 @@ def _process_batch_and_pack(items: list, shared_resources=None) -> list:
             if isinstance(meta, dict):
                 meta["person_hint"] = bool(hints_list[local_i])
                 frame_ts = meta.get("frame_ts")
-            boxes = eng._handle_detections(frames_g[local_i], dets_list[local_i], frame_ts=frame_ts)
-            out_states[idx] = {"boxes": boxes}
+            boxes, static_only = eng._handle_detections(frames_g[local_i], dets_list[local_i], frame_ts=frame_ts)
+            out_states[idx] = {"boxes": boxes, "static_only": static_only}
 
     return out_states
 

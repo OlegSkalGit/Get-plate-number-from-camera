@@ -32,7 +32,9 @@ from scripts.ui.helpers import (
     WindowGeometryTracker,
     apply_borderless_window_style,
     compute_auto_grid,
+    format_geometry_str,
     get_virtual_screen_bounds,
+    update_photo_image,
 )
 from scripts.ui.detail_window import CameraDetailWindow
 from scripts.ui.settings_window import SettingsWindow
@@ -245,8 +247,19 @@ class GridWindowBase:
                 if lb is not None and lb.winfo_manager():
                     lb.pack_forget()
 
-            if rb is not None and rb.winfo_manager():
-                rb.pack_forget()
+            if rb is not None:
+                hw_badge = getattr(self, "lbl_hw_badge", None)
+                btn_exit = getattr(self, "btn_exit", None)
+                is_kiosk = bool(getattr(self, "_kiosk_mode", False))
+                if hw_badge is not None and hw_badge.winfo_manager():
+                    hw_badge.pack_forget()
+                if btn_exit is not None and not is_kiosk:
+                    if not btn_exit.winfo_manager():
+                        btn_exit.pack(side=tk.LEFT)
+                    if not rb.winfo_manager():
+                        rb.pack(side=tk.RIGHT)
+                elif rb.winfo_manager():
+                    rb.pack_forget()
 
             if has_pages:
                 if not self.page_box.winfo_manager():
@@ -261,8 +274,18 @@ class GridWindowBase:
                         pass
                     self._panel_visible = False
         else:
-            if rb is not None and not rb.winfo_manager():
-                rb.pack(side=tk.RIGHT)
+            if rb is not None:
+                hw_badge = getattr(self, "lbl_hw_badge", None)
+                btn_exit = getattr(self, "btn_exit", None)
+                if hw_badge is not None and not hw_badge.winfo_manager():
+                    if btn_exit is not None and btn_exit.winfo_manager():
+                        hw_badge.pack(side=tk.LEFT, padx=(0, 10), before=btn_exit)
+                    else:
+                        hw_badge.pack(side=tk.LEFT, padx=(0, 10))
+                if btn_exit is not None and not btn_exit.winfo_manager():
+                    btn_exit.pack(side=tk.LEFT)
+                if not rb.winfo_manager():
+                    rb.pack(side=tk.RIGHT)
             if has_settings and op_hidden_left:
                 if lb is not None and not lb.winfo_manager():
                     if self.page_box.winfo_manager():
@@ -628,14 +651,17 @@ class GridWindowBase:
             if rgb is not None:
                 if seq != t["last_seq"] or t["photo_tk"] is None:
                     t["last_seq"] = seq
+                    was_placeholder = (t.get("last_ph_key") is not None) or (t["photo_tk"] is None)
                     t["last_ph_key"] = None
                     try:
-                        tk_img = ImageTk.PhotoImage(Image.fromarray(rgb))
+                        prev_tk = t["photo_tk"]
+                        tk_img = update_photo_image(prev_tk, Image.fromarray(rgb))
                         t["photo_tk"] = tk_img
-                        cv.itemconfigure(t["img_id"], image=tk_img, state=tk.NORMAL)
-                        cv.coords(t["img_id"], iw // 2, ih // 2)
-                        cv.itemconfigure(t["ph_id"], state=tk.HIDDEN)
-                        layer_dirty = True
+                        if tk_img is not prev_tk or was_placeholder:
+                            cv.itemconfigure(t["img_id"], image=tk_img, state=tk.NORMAL)
+                            cv.coords(t["img_id"], iw // 2, ih // 2)
+                            cv.itemconfigure(t["ph_id"], state=tk.HIDDEN)
+                            layer_dirty = True
                     except Exception:
                         pass
             else:
@@ -1034,6 +1060,12 @@ class SecondaryMonitorWindow(GridWindowBase):
             self.geom_tracker.close()
         except Exception:
             pass
+        try:
+            borderless = getattr(self, "_borderless_ctl", None)
+            if borderless is not None:
+                borderless.detach()
+        except Exception:
+            pass
         self._clear_tiles()
         try:
             self.win.destroy()
@@ -1147,8 +1179,16 @@ class MainGridWindow(GridWindowBase):
         self._cuda_note_color = "#ffcc00"
 
         # Кеш фонового збору телеметрії (щоб не блокувати UI-потік)
+        self._hw_cache_lock = threading.Lock()
         self._cached_hw_metrics = None
         self._hw_poll_running = True
+
+        # Політика hot-reload плагінів: вимикаємо в режимі оператора або кіоску
+        try:
+            allow_hr = not (op_mode == "operator" or bool(gen_cfg.get("kiosk_mode", False)))
+            self.registry.set_hot_reload_allowed(allow_hr)
+        except Exception:
+            pass
 
         # Синхронізація автозапуску та режиму кіоску
         self._sync_windows_startup(bool(gen_cfg.get("autostart_os_and_play", False)))
@@ -1437,7 +1477,7 @@ class MainGridWindow(GridWindowBase):
                             ai_ids = [ent["id"] for ent in self.registry.list_modules(kind="ai")]
                             self.inference_pool.invalidate_all()
                             self.camera_manager.sync_from_config()
-                            for u in list(self.camera_manager.units.values()):
+                            for u in self.camera_manager.get_units_snapshot():
                                 u.force_reload_modules(ai_ids)
                         except Exception as e:
                             print(f"[CUDA hot-reload error]: {e}")
@@ -1594,7 +1634,7 @@ class MainGridWindow(GridWindowBase):
         else:
             py_exe = sys.executable
             pyw = os.path.join(os.path.dirname(py_exe), "pythonw.exe")
-            if os.path.basename(py_exe).lower() == "pythonw.exe" and os.path.exists(pyw):
+            if sys.platform == "win32" and os.path.basename(py_exe).lower() != "pythonw.exe" and os.path.exists(pyw):
                 py_exe = pyw
             cmd = [py_exe, os.path.abspath(os.path.join(self.base_dir, "app.py"))]
 
@@ -1866,7 +1906,7 @@ class MainGridWindow(GridWindowBase):
         except Exception:
             px = max(0, (dlg.winfo_screenwidth() - w) // 2)
             py = max(0, (dlg.winfo_screenheight() - h) // 2)
-        dlg.geometry(f"{w}x{h}+{px}+{py}")
+        dlg.geometry(format_geometry_str(px, py, w, h))
 
         frm = tk.Frame(dlg, bg="#181818", padx=18, pady=16)
         frm.pack(fill="both", expand=True)
@@ -1940,13 +1980,34 @@ class MainGridWindow(GridWindowBase):
                 ent.focus_set()
                 return
             try:
+                wait_s = float(getattr(self.cfg_mgr, "get_rate_limit_wait", lambda: 0.0)())
+                if wait_s > 0.0:
+                    err_var.set(
+                        tr(
+                            "ui.auth.err_rate_limited",
+                            "Too many attempts. Wait {sec} s.",
+                            sec=max(1, int(round(wait_s))),
+                        )
+                    )
+                    ent.focus_set()
+                    return
                 if self.cfg_mgr.verify_password(pwd):
                     result["ok"] = True
                     dlg.destroy()
                     return
             except Exception:
                 pass
-            err_var.set(tr("ui.auth.err_wrong", "Incorrect password. Try again."))
+            wait_s = float(getattr(self.cfg_mgr, "get_rate_limit_wait", lambda: 0.0)())
+            if wait_s > 0.0:
+                err_var.set(
+                    tr(
+                        "ui.auth.err_rate_limited",
+                        "Too many attempts. Wait {sec} s.",
+                        sec=max(1, int(round(wait_s))),
+                    )
+                )
+            else:
+                err_var.set(tr("ui.auth.err_wrong", "Incorrect password. Try again."))
             ent.selection_range(0, "end")
             ent.focus_set()
 
@@ -2073,7 +2134,14 @@ class MainGridWindow(GridWindowBase):
 
         self._refresh_mode_badge()
         self._sync_windows_startup(bool(gen_cfg.get("autostart_os_and_play", False)))
-        self._apply_kiosk_mode(bool(gen_cfg.get("kiosk_mode", False)))
+        kiosk_on = bool(gen_cfg.get("kiosk_mode", False))
+        self._apply_kiosk_mode(kiosk_on)
+        try:
+            is_op = str(gen_cfg.get("operation_mode", "server")).strip().lower() == "operator"
+            self.registry.set_hot_reload_allowed(not (is_op or kiosk_on))
+        except Exception:
+            pass
+        self._sync_top_bar_for_mode()
         self.camera_manager.sync_from_config()
 
         cams_by_uid = {c["uuid"]: c for c in (snap.get("cameras") or [])}
@@ -2348,13 +2416,16 @@ class MainGridWindow(GridWindowBase):
             self._admin_exit()
             return
         t0 = time.perf_counter()
-        interval_ms = self._render_tiles_once()
+        intervals = [int(self._render_tiles_once())]
         for mwin in list(self.monitor_windows.values()):
             try:
                 if mwin.win.winfo_exists() and not mwin._is_closing:
-                    mwin.render_tiles_once()
+                    sub_ms = mwin.render_tiles_once()
+                    if sub_ms is not None:
+                        intervals.append(int(sub_ms))
             except Exception:
                 pass
+        interval_ms = min(intervals) if intervals else 83
         dt_ms = int((time.perf_counter() - t0) * 1000.0)
         delay_ms = max(25, int(interval_ms) - dt_ms)
         if not self._is_closing:
@@ -2366,16 +2437,22 @@ class MainGridWindow(GridWindowBase):
     def _start_hw_poll_thread(self):
         def _loop():
             while self._hw_poll_running and not self._is_closing:
-                if (not self._window_minimized) or (self._cached_hw_metrics is None):
+                with self._hw_cache_lock:
+                    need_poll = (not self._window_minimized) or (self._cached_hw_metrics is None)
+                if need_poll:
+                    metrics = None
                     try:
-                        self._cached_hw_metrics = self.hw_monitor.get_live_metrics(include_disks=False)
+                        metrics = self.hw_monitor.get_live_metrics(include_disks=False)
                     except TypeError:
                         try:
-                            self._cached_hw_metrics = self.hw_monitor.get_live_metrics()
+                            metrics = self.hw_monitor.get_live_metrics()
                         except Exception:
-                            pass
+                            metrics = None
                     except Exception:
-                        pass
+                        metrics = None
+                    if metrics is not None:
+                        with self._hw_cache_lock:
+                            self._cached_hw_metrics = metrics
                 for _ in range(15):
                     if not self._hw_poll_running or self._is_closing:
                         break
@@ -2392,7 +2469,8 @@ class MainGridWindow(GridWindowBase):
             except Exception:
                 pass
             return
-        m = self._cached_hw_metrics
+        with self._hw_cache_lock:
+            m = self._cached_hw_metrics
         if m is None:
             try:
                 self.lbl_hw_badge.configure(
@@ -2735,7 +2813,16 @@ def prompt_startup_login(root: tk.Tk, cfg_mgr: ConfigManager) -> bool:
 
         try:
             btn_unlock.configure(state=tk.NORMAL)
-            if err_code == "corrupt_data":
+            if err_code == "rate_limited":
+                wait_s = float(getattr(cfg_mgr, "get_rate_limit_wait", lambda: 0.0)())
+                err_var.set(
+                    tr(
+                        "ui.auth.err_rate_limited",
+                        "Too many attempts. Wait {sec} s.",
+                        sec=max(1, int(round(wait_s))),
+                    )
+                )
+            elif err_code == "corrupt_data":
                 err_var.set(
                     tr(
                         "ui.auth.err_corrupt",
@@ -2794,7 +2881,7 @@ def prompt_startup_login(root: tk.Tk, cfg_mgr: ConfigManager) -> bool:
         mx, my, mw, mh = _get_pointer_monitor_work_area(dlg)
         x = mx + max(0, (mw - dw) // 2)
         y = my + max(0, (mh - dh) // 2)
-        dlg.geometry(f"{dw}x{dh}+{x}+{y}")
+        dlg.geometry(format_geometry_str(x, y, dw, dh))
         dlg.deiconify()
         dlg.lift()
         dlg.focus_force()
@@ -2827,8 +2914,8 @@ def main(base_dir: str = None):
     except Exception:
         pass
 
-    registry = ModuleRegistry(target_dir)
-    cfg_mgr = ConfigManager(target_dir, registry=registry)
+    # Спочатку читаємо конфіг і перевіряємо пароль ДО завантаження зовнішніх плагінів із scripts/modules/
+    cfg_mgr = ConfigManager(target_dir, registry=None)
     init_i18n(target_dir, lang_code=cfg_mgr.get_language())
 
     root = tk.Tk()
@@ -2849,6 +2936,12 @@ def main(base_dir: str = None):
         except Exception:
             pass
 
+    gen_cfg = (cfg_mgr.get_ui_fast_config().get("general") or {})
+    allow_hot_reload = not (
+        str(gen_cfg.get("operation_mode", "server")).strip().lower() == "operator"
+        or bool(gen_cfg.get("kiosk_mode", False))
+    )
+    registry = ModuleRegistry(target_dir, allow_hot_reload=allow_hot_reload)
     cfg_mgr.sync_with_registry(registry)
     MainGridWindow(root, base_dir=base_dir, registry=registry, cfg_mgr=cfg_mgr)
     root.mainloop()

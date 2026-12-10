@@ -2,6 +2,7 @@ import os
 import re
 import sys
 import json
+import string
 import threading
 import unicodedata
 
@@ -9,6 +10,31 @@ DEFAULT_LANGUAGE = "uk"
 FALLBACK_LANGUAGE = "en"
 
 _CODE_SUFFIX_RE = re.compile(r"\[([^\[\]]+)\]\s*$")
+_SIMPLE_FIELD_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+class _SafeTranslationFormatter(string.Formatter):
+    """
+    Безпечний форматувальник шаблонів перекладу: забороняє обхід атрибутів
+    (`{err.__class__}`) та індексацію (`{x[0]}`), дозволяючи лише прості іменовані ключі.
+    """
+    def get_field(self, field_name, args, kwargs):
+        name = str(field_name or "").strip()
+        if not _SIMPLE_FIELD_RE.match(name):
+            raise ValueError(f"Unsafe format field: {field_name!r}")
+        if name not in kwargs:
+            raise KeyError(name)
+        val = kwargs[name]
+        if isinstance(val, BaseException):
+            val = str(val)
+        return val, name
+
+
+_SAFE_FORMATTER = _SafeTranslationFormatter()
+
+
+def _safe_format(template: str, kwargs: dict) -> str:
+    return _SAFE_FORMATTER.vformat(str(template), (), kwargs)
 
 
 def _alpha_sort_key(text: str) -> str:
@@ -42,24 +68,44 @@ def format_language_label(meta: dict) -> str:
     return f"{native} ({name}) [{code}]"
 
 
+def _load_strings_from_file(fpath: str) -> dict:
+    try:
+        with open(fpath, "r", encoding="utf-8-sig") as f:
+            data = json.load(f)
+    except Exception as e:
+        print(f"[i18n] Failed to load strings from '{fpath}': {e}")
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    raw_strings = data.get("strings") if isinstance(data.get("strings"), dict) else {}
+    return {str(k): str(v) for k, v in raw_strings.items() if k is not None and v is not None}
+
+
 class LanguageManager:
     """
     Менеджер мультимовності додатку.
-    Завантажує окремі JSON-файли локалізації з папки lang/ (<code >.json),
-    забезпечує fallback на англійську ('en') та безпечну підстановку параметрів.
+    Завантажує метадані з lang/*.json і тримає в пам'яті таблиці рядків лише
+    для активної мови та fallback ('en'), довантажуючи інші мови на вимогу.
     """
     def __init__(self, base_dir: str = None, lang_code: str = None):
         self._lock = threading.RLock()
         self.base_dir = os.path.abspath(base_dir or _default_base_dir())
-        self._languages = {}     # canonical_code -> {"meta": dict, "strings": dict, "path": str}
+        self._languages = {}     # canonical_code -> {"meta": dict, "strings": dict | None, "path": str}
         self._norm_to_canon = {} # lowercase code -> canonical_code
         self._label_to_code = {} # display label -> canonical_code
         self._current_code = DEFAULT_LANGUAGE
-        self._active_strings = {}
-        self._en_strings = {}
+        self._maps = ({}, {})    # immutable tuple (active_strings, en_strings) for lock-free reads
 
         self.reload()
         self.set_language(lang_code or DEFAULT_LANGUAGE)
+
+    @property
+    def _active_strings(self) -> dict:
+        return self._maps[0]
+
+    @property
+    def _en_strings(self) -> dict:
+        return self._maps[1]
 
     def _candidate_lang_dirs(self) -> list:
         dirs = []
@@ -75,6 +121,14 @@ class LanguageManager:
 
     def get_lang_dir(self) -> str:
         return os.path.join(self.base_dir, "lang")
+
+    def _ensure_strings_loaded_locked(self, code: str) -> dict:
+        ent = self._languages.get(code)
+        if not ent:
+            return {}
+        if ent["strings"] is None:
+            ent["strings"] = _load_strings_from_file(ent["path"])
+        return ent["strings"]
 
     def reload(self):
         loaded = {}
@@ -104,17 +158,11 @@ class LanguageManager:
                 if not isinstance(data, dict):
                     continue
                 raw_meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
-                raw_strings = data.get("strings") if isinstance(data.get("strings"), dict) else {}
 
                 stem = os.path.splitext(fn)[0]
                 code = str(raw_meta.get("code") or stem).strip()
                 if not code:
                     continue
-
-                try:
-                    order = int(raw_meta.get("order", 999))
-                except Exception:
-                    order = 999
 
                 name = str(raw_meta.get("name") or code).strip()
                 native_name = str(raw_meta.get("native_name") or name).strip()
@@ -125,19 +173,27 @@ class LanguageManager:
                     "name": name,
                     "native_name": native_name,
                     "direction": direction,
-                    "order": order,
                 }
                 meta["label"] = format_language_label(meta)
-
-                strings_clean = {}
-                for k, v in raw_strings.items():
-                    if k is not None and v is not None:
-                        strings_clean[str(k)] = str(v)
 
                 low_k = code.lower().replace("_", "-")
                 prev_canon = norm_map.get(low_k)
                 if prev_canon and prev_canon in loaded and prev_canon != code:
                     loaded.pop(prev_canon, None)
+
+                # Тримаємо рядки в пам'яті одразу тільки для fallback/default/поточної мови,
+                # решту підвантажимо ліниво при перемиканні мови (економія ~8 МБ RAM)
+                keep_eager = low_k in (
+                    FALLBACK_LANGUAGE.lower(),
+                    DEFAULT_LANGUAGE.lower(),
+                    str(self._current_code or "").lower().replace("_", "-"),
+                )
+                strings_clean = None
+                if keep_eager:
+                    raw_strings = data.get("strings") if isinstance(data.get("strings"), dict) else {}
+                    strings_clean = {
+                        str(k): str(v) for k, v in raw_strings.items() if k is not None and v is not None
+                    }
 
                 loaded[code] = {
                     "meta": meta,
@@ -153,27 +209,29 @@ class LanguageManager:
                 ent["meta"]["label"]: code for code, ent in loaded.items()
             }
             en_canon = self._resolve_code_locked(FALLBACK_LANGUAGE)
-            self._en_strings = dict((loaded.get(en_canon) or {}).get("strings") or {})
+            en_strings = dict(self._ensure_strings_loaded_locked(en_canon)) if en_canon else {}
 
             cur_canon = self._resolve_code_locked(self._current_code)
             if cur_canon:
                 self._current_code = cur_canon
-                self._active_strings = dict((loaded.get(cur_canon) or {}).get("strings") or {})
+                active_strings = dict(self._ensure_strings_loaded_locked(cur_canon))
             elif loaded:
                 def_canon = self._resolve_code_locked(DEFAULT_LANGUAGE)
                 if def_canon:
                     self._current_code = def_canon
-                    self._active_strings = dict((loaded.get(def_canon) or {}).get("strings") or {})
+                    active_strings = dict(self._ensure_strings_loaded_locked(def_canon))
                 elif en_canon:
                     self._current_code = en_canon
-                    self._active_strings = dict(self._en_strings)
+                    active_strings = dict(en_strings)
                 else:
-                    first_code = sorted(loaded.keys())[0]
+                    first_code = self.list_languages()[0]["code"]
                     self._current_code = first_code
-                    self._active_strings = dict(loaded[first_code]["strings"])
+                    active_strings = dict(self._ensure_strings_loaded_locked(first_code))
             else:
                 self._current_code = DEFAULT_LANGUAGE
-                self._active_strings = {}
+                active_strings = {}
+
+            self._maps = (active_strings, en_strings)
 
     def _resolve_code_locked(self, code: str) -> str:
         raw = str(code or "").strip()
@@ -206,14 +264,17 @@ class LanguageManager:
             resolved = self._resolve_code_locked(code)
             if not resolved:
                 resolved = self._resolve_code_locked(DEFAULT_LANGUAGE)
+            if not resolved:
+                resolved = self._resolve_code_locked(FALLBACK_LANGUAGE)
             if not resolved and self._languages:
                 resolved = self.list_languages()[0]["code"]
             if resolved:
                 self._current_code = resolved
-                self._active_strings = dict(self._languages[resolved]["strings"])
+                active_strings = dict(self._ensure_strings_loaded_locked(resolved))
             else:
                 self._current_code = DEFAULT_LANGUAGE
-                self._active_strings = {}
+                active_strings = {}
+            self._maps = (active_strings, self._maps[1])
             return self._current_code
 
     def get_language(self) -> str:
@@ -226,17 +287,18 @@ class LanguageManager:
             ent = self._languages.get(c)
             if ent:
                 return dict(ent["meta"])
-            return {
-                "code": c or DEFAULT_LANGUAGE,
-                "name": "English",
-                "native_name": "English",
-                "direction": "ltr",
-                "order": 1,
-                "label": "English [en]",
-            }
+            fb_code = c or DEFAULT_LANGUAGE
+            if fb_code.lower() == "uk":
+                meta = {"code": "uk", "name": "Ukrainian", "native_name": "Українська", "direction": "ltr"}
+            elif fb_code.lower() == "en":
+                meta = {"code": "en", "name": "English", "native_name": "English", "direction": "ltr"}
+            else:
+                meta = {"code": fb_code, "name": fb_code, "native_name": fb_code, "direction": "ltr"}
+            meta["label"] = format_language_label(meta)
+            return meta
 
     def get_language_label(self, code: str = None) -> str:
-        return str(self.get_language_meta(code).get("label") or "English [en]")
+        return str(self.get_language_meta(code).get("label") or f"{DEFAULT_LANGUAGE} [{DEFAULT_LANGUAGE}]")
 
     def list_languages(self) -> list:
         with self._lock:
@@ -254,9 +316,9 @@ class LanguageManager:
 
     def parse_language_code(self, label_or_code: str, fallback: str = DEFAULT_LANGUAGE) -> str:
         s = str(label_or_code or "").strip()
-        if not s:
-            return self._resolve_code_locked(fallback) or DEFAULT_LANGUAGE
         with self._lock:
+            if not s:
+                return self._resolve_code_locked(fallback) or self._resolve_code_locked(FALLBACK_LANGUAGE) or DEFAULT_LANGUAGE
             if s in self._label_to_code:
                 return self._label_to_code[s]
             m = _CODE_SUFFIX_RE.search(s)
@@ -271,14 +333,12 @@ class LanguageManager:
             return fb or (self._current_code or DEFAULT_LANGUAGE)
 
     def has_key(self, key: str) -> bool:
-        with self._lock:
-            return (key in self._active_strings) or (key in self._en_strings)
+        active_map, en_map = self._maps
+        return (key in active_map) or (key in en_map)
 
     def tr(self, key: str, default: str = None, **kwargs) -> str:
         k = str(key or "")
-        with self._lock:
-            active_map = self._active_strings
-            en_map = self._en_strings
+        active_map, en_map = self._maps
 
         raw = active_map.get(k)
         if raw is None or raw == "":
@@ -290,13 +350,13 @@ class LanguageManager:
             return raw
 
         try:
-            return raw.format(**kwargs)
+            return _safe_format(raw, kwargs)
         except Exception:
             fallback_tmpl = en_map.get(k)
             if not fallback_tmpl:
                 fallback_tmpl = k if default is None else str(default)
             try:
-                return str(fallback_tmpl).format(**kwargs)
+                return _safe_format(fallback_tmpl, kwargs)
             except Exception:
                 return raw
 
@@ -307,6 +367,9 @@ _GLOBAL_MANAGER = None
 
 def get_language_manager() -> LanguageManager:
     global _GLOBAL_MANAGER
+    mgr = _GLOBAL_MANAGER
+    if mgr is not None:
+        return mgr
     with _GLOBAL_LOCK:
         if _GLOBAL_MANAGER is None:
             _GLOBAL_MANAGER = LanguageManager(base_dir=_default_base_dir(), lang_code=DEFAULT_LANGUAGE)

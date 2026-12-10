@@ -1,5 +1,6 @@
 import os
 import time
+import shutil
 import threading
 import numpy as np
 
@@ -12,7 +13,23 @@ try:
 except ImportError:
     cv2 = None
 
-STREAM_PREFIXES = ("rtsp://", "rtsps://", "http://", "https://", "rtmp://", "udp://", "tcp://")
+STREAM_PREFIXES = ("rtsp://", "rtsps://", "http://", "https://", "rtmp://", "udp://", "tcp://", "srt://")
+
+
+def _is_mod_enabled(m_cfg: dict, spec: dict = None) -> bool:
+    default_on = bool((spec or {}).get("default_enabled", True))
+    if not isinstance(m_cfg, dict):
+        return default_on
+    return bool(m_cfg.get("on", default_on))
+
+
+def _is_in_staging_dir(root_dir: str, base_folder: str) -> bool:
+    try:
+        rel = os.path.relpath(root_dir, base_folder)
+        parts = [p.lower() for p in rel.split(os.sep) if p and p != "."]
+        return "_staging" in parts
+    except Exception:
+        return os.path.basename(root_dir).lower() == "_staging"
 
 
 def parse_source_value(raw_source):
@@ -228,6 +245,9 @@ class CameraUnit:
 
         self._sub_thread = None
         self._main_thread = None
+        self._run_gen = 0
+        self._stop_event = threading.Event()
+        self._stop_event.set()
 
         self._init_engines()
 
@@ -243,8 +263,12 @@ class CameraUnit:
             sub_raw = str(self.cam_cfg.get("sub_source", "") or "")
             fmt = getattr(self, "source_disk_formatter", None)
             if callable(fmt):
-                main_disk = fmt(main_raw)
-                sub_disk = fmt(sub_raw)
+                try:
+                    main_disk = fmt(main_raw, context=f"{self.uuid}:main_source")
+                    sub_disk = fmt(sub_raw, context=f"{self.uuid}:sub_source")
+                except TypeError:
+                    main_disk = fmt(main_raw)
+                    sub_disk = fmt(sub_raw)
             else:
                 main_disk = main_raw
                 sub_disk = sub_raw
@@ -466,9 +490,14 @@ class CameraUnit:
                 self._sync_recorders_state()
 
     def start(self):
-        if self.running or not self.cam_cfg.get("enabled", True):
-            return
-        self.running = True
+        with self.lock:
+            if self.running or not self.cam_cfg.get("enabled", True):
+                return
+            self.running = True
+            self._run_gen += 1
+            my_gen = self._run_gen
+            stop_ev = threading.Event()
+            self._stop_event = stop_ev
 
         main_src = parse_source_value(self.cam_cfg.get("main_source", ""))
         sub_src = parse_source_value(self.cam_cfg.get("sub_source", ""))
@@ -476,24 +505,39 @@ class CameraUnit:
         has_dedicated_sub = bool(sub_src != "" and not (is_local_device_or_file(main_src) and sub_src == main_src))
 
         if has_dedicated_sub:
-            self._sub_status = "connecting"
-            self._sub_thread = threading.Thread(target=self._sub_capture_loop, args=(sub_src,), daemon=True)
+            with self.lock:
+                self._sub_status = "connecting"
+            self._sub_thread = threading.Thread(
+                target=self._sub_capture_loop,
+                args=(sub_src, my_gen, stop_ev),
+                daemon=True,
+            )
             self._sub_thread.start()
         else:
-            self._sub_status = "fallback_main"
+            with self.lock:
+                self._sub_status = "fallback_main"
 
         self._sync_recorders_state()
 
-        self._main_status = "standby"
+        with self.lock:
+            self._main_status = "standby"
         self._main_thread = threading.Thread(
             target=self._main_capture_loop,
-            args=(main_src, has_dedicated_sub),
+            args=(main_src, has_dedicated_sub, my_gen, stop_ev),
             daemon=True,
         )
         self._main_thread.start()
 
     def stop(self):
-        self.running = False
+        with self.lock:
+            self.running = False
+            self._run_gen += 1
+            stop_ev = self._stop_event
+            stop_ev.set()
+            sub_t = self._sub_thread
+            main_t = self._main_thread
+            self._sub_thread = None
+            self._main_thread = None
         with self._engines_lock:
             rec_items = [
                 (mid, self.engines.get(mid), self._engine_specs.get(mid) or self.registry.get_spec(mid))
@@ -508,10 +552,10 @@ class CameraUnit:
                     except Exception:
                         pass
 
-        if self._sub_thread is not None and self._sub_thread.is_alive():
-            self._sub_thread.join(timeout=2.0)
-        if self._main_thread is not None and self._main_thread.is_alive():
-            self._main_thread.join(timeout=2.0)
+        if sub_t is not None and sub_t.is_alive():
+            sub_t.join(timeout=2.5)
+        if main_t is not None and main_t.is_alive():
+            main_t.join(timeout=2.5)
 
         with self._engines_lock:
             all_items = [
@@ -535,6 +579,10 @@ class CameraUnit:
                     except Exception:
                         pass
 
+        with self._overlay_lock:
+            self._last_ai_object_ts = 0.0
+            self._overlay_state = {}
+
         with self.lock:
             self._sub_status = "disabled"
             self._main_status = "disabled"
@@ -546,7 +594,6 @@ class CameraUnit:
             self._motion_frames_done = 0
             self._last_full_ai_ts = 0.0
             self._last_ai_sig = None
-            self._last_ai_object_ts = 0.0
 
     def add_detail_subscriber(self):
         with self.lock:
@@ -616,12 +663,12 @@ class CameraUnit:
             mod_defs = list(self._known_mod_ids)
         if mod_defs:
             modules_on = {
-                mid: bool((mods.get(mid) or {}).get("on", False))
-                for mid, _def in mod_defs
+                mid: bool((mods.get(mid) or {}).get("on", def_on))
+                for mid, def_on in mod_defs
             }
         else:
             modules_on = {
-                ent["id"]: bool((mods.get(ent["id"]) or {}).get("on", False))
+                ent["id"]: _is_mod_enabled(mods.get(ent["id"]), ent["spec"])
                 for ent in self.registry.list_modules()
             }
         eff_allow_write = self._effective_allow_disk_write()
@@ -666,10 +713,32 @@ class CameraUnit:
             "overlay": overlay,
         }
 
-    def _sleep_interruptible(self, seconds: float):
+    def _is_gen_active(self, gen: int, stop_ev: threading.Event) -> bool:
+        return self.running and (not stop_ev.is_set()) and (self._run_gen == gen)
+
+    def _sleep_interruptible(self, seconds: float, stop_ev: threading.Event = None):
+        if stop_ev is not None:
+            stop_ev.wait(timeout=max(0.01, float(seconds)))
+            return
         end_ts = time.time() + seconds
         while self.running and time.time() < end_ts:
             time.sleep(min(0.2, max(0.01, end_ts - time.time())))
+
+    def _notify_recorders_ai_presence(self, present: bool):
+        """Оновлює ознаку наявності AI-об'єктів для всіх активних recorder-модулів (включно з режимом copy)."""
+        for ent in self.registry.list_modules(kind="recorder"):
+            mid = ent["id"]
+            spec = ent["spec"]
+            fn = spec.get("set_ai_object_present")
+            if not callable(fn):
+                continue
+            with self._engines_lock:
+                eng = self.engines.get(mid)
+            if eng is not None:
+                try:
+                    fn(eng, bool(present))
+                except Exception:
+                    pass
 
     def _needs_main_decode(self, has_dedicated_sub: bool, main_src) -> bool:
         with self.lock:
@@ -684,14 +753,14 @@ class CameraUnit:
         mods = self.cam_cfg.get("modules") or {}
         for ent in self.registry.list_modules(kind="ai"):
             mc = mods.get(ent["id"]) or {}
-            if mc.get("on", False) and is_date_range_active(mc.get("date_from", ""), mc.get("date_to", "")):
+            if _is_mod_enabled(mc, ent["spec"]) and is_date_range_active(mc.get("date_from", ""), mc.get("date_to", "")):
                 return True
 
         for ent in self.registry.list_modules(kind="recorder"):
             mid = ent["id"]
             spec = ent["spec"]
             mc = mods.get(mid) or {}
-            if mc.get("on", False) and is_date_range_active(mc.get("date_from", ""), mc.get("date_to", "")):
+            if _is_mod_enabled(mc, spec) and is_date_range_active(mc.get("date_from", ""), mc.get("date_to", "")):
                 with self._engines_lock:
                     eng = self.engines.get(mid)
                 if eng is not None:
@@ -706,7 +775,7 @@ class CameraUnit:
         mods = self.cam_cfg.get("modules") or {}
         for ent in self.registry.list_modules(kind="ai"):
             mc = mods.get(ent["id"]) or {}
-            if mc.get("on", False) and is_date_range_active(mc.get("date_from", ""), mc.get("date_to", "")):
+            if _is_mod_enabled(mc, ent["spec"]) and is_date_range_active(mc.get("date_from", ""), mc.get("date_to", "")):
                 return True
         return False
 
@@ -727,7 +796,7 @@ class CameraUnit:
                 self._latest_grid_rgb = rgb
                 self._latest_grid_seq += 1
 
-    def _sub_capture_loop(self, sub_src):
+    def _sub_capture_loop(self, sub_src, my_gen: int, stop_ev: threading.Event):
         if cv2 is None:
             with self.lock:
                 self._sub_status = "offline"
@@ -742,7 +811,7 @@ class CameraUnit:
         fps_t0 = time.time()
 
         try:
-            while self.running:
+            while self._is_gen_active(my_gen, stop_ev):
                 with self.lock:
                     vis_now = self._visible_to_grid
                 if not vis_now:
@@ -756,7 +825,7 @@ class CameraUnit:
                         self._latest_grid_rgb = None
                         self._sub_status = "standby"
                         self._sub_fps = 0.0
-                    self._sleep_interruptible(0.25)
+                    self._sleep_interruptible(0.25, stop_ev)
                     continue
 
                 if cap is None or not cap.isOpened():
@@ -765,6 +834,8 @@ class CameraUnit:
                     with self.lock:
                         self._sub_status = "connecting"
                     cap, _ = open_video_capture(sub_src, decode_mode=dec_mode, decode_threads=dec_threads)
+                    if not self._is_gen_active(my_gen, stop_ev):
+                        break
                     with self.lock:
                         still_vis = self._visible_to_grid
                     if not still_vis:
@@ -779,7 +850,7 @@ class CameraUnit:
                         with self.lock:
                             self._sub_status = "offline"
                             self._sub_fps = 0.0
-                        self._sleep_interruptible(2.0)
+                        self._sleep_interruptible(2.0, stop_ev)
                         continue
 
                     tfps = cap.get(cv2.CAP_PROP_FPS) or 15.0
@@ -828,7 +899,7 @@ class CameraUnit:
                         with self.lock:
                             self._sub_status = "reconnecting"
                             self._sub_fps = 0.0
-                        self._sleep_interruptible(2.0)
+                        self._sleep_interruptible(2.0, stop_ev)
                     else:
                         time.sleep(0.04)
                     continue
@@ -848,7 +919,7 @@ class CameraUnit:
                 if is_file:
                     sleep_d = frame_delay - (time.time() - t0)
                     if sleep_d > 0:
-                        time.sleep(sleep_d)
+                        stop_ev.wait(timeout=sleep_d)
         finally:
             if cap is not None:
                 try:
@@ -856,7 +927,7 @@ class CameraUnit:
                 except Exception:
                     pass
 
-    def _main_capture_loop(self, main_src, has_dedicated_sub: bool):
+    def _main_capture_loop(self, main_src, has_dedicated_sub: bool, my_gen: int, stop_ev: threading.Event):
         is_stream = is_network_stream_source(main_src) or isinstance(main_src, int)
         is_file = not is_stream
         cap = None
@@ -868,11 +939,12 @@ class CameraUnit:
         next_rec_push_ts = 0.0
 
         try:
-            while self.running:
+            while self._is_gen_active(my_gen, stop_ev):
                 eff_allow_write = self._effective_allow_disk_write()
                 mods = self.cam_cfg.get("modules") or {}
                 active_rec_feed = []
                 max_rec_fps = 0.0
+                ai_obj_present_now = self.is_ai_object_present(hold_sec=3.0)
 
                 for ent in self.registry.list_modules(kind="recorder"):
                     mid = ent["id"]
@@ -884,13 +956,19 @@ class CameraUnit:
                     mc = mods.get(mid) or {}
                     allowed = (
                         eff_allow_write
-                        and bool(mc.get("on", False))
+                        and _is_mod_enabled(mc, spec)
                         and is_date_range_active(mc.get("date_from", ""), mc.get("date_to", ""))
                     )
                     set_fn = spec.get("set_allowed")
                     if callable(set_fn):
                         try:
                             set_fn(eng, allowed)
+                        except Exception:
+                            pass
+                    set_ai_fn = spec.get("set_ai_object_present")
+                    if callable(set_ai_fn):
+                        try:
+                            set_ai_fn(eng, ai_obj_present_now)
                         except Exception:
                             pass
                     if not eff_allow_write:
@@ -935,7 +1013,7 @@ class CameraUnit:
                             self._latest_grid_rgb = None
                             self._sub_status = "offline" if cv2 is None else "standby"
                             self._sub_fps = 0.0
-                    self._sleep_interruptible(0.25)
+                    self._sleep_interruptible(0.25, stop_ev)
                     continue
 
                 if cap is None or not cap.isOpened():
@@ -944,6 +1022,8 @@ class CameraUnit:
                     with self.lock:
                         self._main_status = "connecting"
                     cap, _ = open_video_capture(main_src, decode_mode=dec_mode, decode_threads=dec_threads)
+                    if not self._is_gen_active(my_gen, stop_ev):
+                        break
                     if not self._needs_main_decode(has_dedicated_sub, main_src):
                         if cap is not None:
                             try:
@@ -959,7 +1039,7 @@ class CameraUnit:
                         if not has_dedicated_sub:
                             with self.lock:
                                 self._sub_status = "offline"
-                        self._sleep_interruptible(2.0)
+                        self._sleep_interruptible(2.0, stop_ev)
                         continue
 
                     tfps = cap.get(cv2.CAP_PROP_FPS) or 30.0
@@ -1037,7 +1117,7 @@ class CameraUnit:
                             with self.lock:
                                 self._sub_status = "reconnecting"
                                 self._sub_fps = 0.0
-                        self._sleep_interruptible(2.0)
+                        self._sleep_interruptible(2.0, stop_ev)
                     else:
                         time.sleep(0.04)
                     continue
@@ -1095,7 +1175,7 @@ class CameraUnit:
                 if is_file:
                     sleep_d = frame_delay - (time.time() - t0)
                     if sleep_d > 0:
-                        time.sleep(sleep_d)
+                        stop_ev.wait(timeout=sleep_d)
         finally:
             if cap is not None:
                 try:
@@ -1162,7 +1242,7 @@ class CameraUnit:
             mc = mods.get(mid) or {}
             is_on = (
                 eng is not None
-                and bool(mc.get("on", False))
+                and _is_mod_enabled(mc, spec)
                 and is_date_range_active(mc.get("date_from", ""), mc.get("date_to", ""))
             )
             sig_parts.append((mid, id(eng), is_on))
@@ -1175,7 +1255,7 @@ class CameraUnit:
                     except Exception:
                         pass
                 prev_st = prev_states.get(mid)
-                if prev_st and prev_st.get("boxes"):
+                if prev_st and prev_st.get("boxes") and not prev_st.get("static_only"):
                     any_prev_boxes = True
                 active_items.append((mid, spec, eng, prev_st))
             else:
@@ -1296,11 +1376,12 @@ class CameraUnit:
                 if isinstance(st, dict) and st.get("boxes"):
                     any_obj = True
                     break
-            if any_obj:
-                self._last_ai_object_ts = time.time()
 
             with self._overlay_lock:
                 self._overlay_state = new_states
+                if any_obj:
+                    self._last_ai_object_ts = time.time()
+            self._notify_recorders_ai_presence(self.is_ai_object_present(hold_sec=3.0))
         except Exception as e:
             print(f"[AI Camera Error {self.cam_cfg.get('name')}]: {e}")
         finally:
@@ -1308,13 +1389,14 @@ class CameraUnit:
 
     def is_ai_object_present(self, hold_sec: float = 3.0) -> bool:
         """Return True while any active AI module sees an object or within hold_sec after last detection."""
+        now_t = time.time()
         with self._overlay_lock:
             for st in self._overlay_state.values():
                 if isinstance(st, dict) and st.get("boxes"):
-                    self._last_ai_object_ts = time.time()
+                    self._last_ai_object_ts = now_t
                     return True
-        last_ts = float(getattr(self, "_last_ai_object_ts", 0.0) or 0.0)
-        return last_ts > 0.0 and (time.time() - last_ts) <= float(hold_sec)
+            last_ts = float(self._last_ai_object_ts or 0.0)
+        return last_ts > 0.0 and (now_t - last_ts) <= float(hold_sec)
 
 
 def _sort_ai_entries_for_cascade(ai_entries: list) -> list:
@@ -1408,36 +1490,58 @@ class CameraManager:
         )
 
         new_map = {c["uuid"]: c for c in cams}
+        src_fmt = getattr(self.cfg_mgr, "format_source_for_disk", None)
+
+        to_remove = []
+        to_update = []
+        to_create = []
         with self._lock:
             for uid in list(self.units.keys()):
                 if uid not in new_map:
-                    unit = self.units.pop(uid)
-                    unit.stop()
-
-            src_fmt = getattr(self.cfg_mgr, "format_source_for_disk", None)
+                    to_remove.append(self.units.pop(uid))
             for c in cams:
                 uid = c["uuid"]
-                arch_dir = self.cfg_mgr.get_camera_archive_dir(uid)
                 if uid in self.units:
-                    self.units[uid].source_disk_formatter = src_fmt
-                    self.units[uid].update_config(c, hw_cfg_eff, allow_disk_write=allow_write)
+                    to_update.append((self.units[uid], c))
                 else:
-                    unit = CameraUnit(
-                        c,
-                        archive_dir=arch_dir,
-                        inference_pool=self.inference_pool,
-                        registry=self.registry,
-                        hardware_cfg=hw_cfg_eff,
-                        on_saved_event=self.on_saved_event,
-                        allow_disk_write=allow_write,
-                        source_disk_formatter=src_fmt,
-                    )
+                    to_create.append(c)
+            vis_snap = set(self._visible_grid_uuids) if self._visible_grid_uuids is not None else None
+            is_running_now = self._running
+
+        for unit in to_remove:
+            try:
+                unit.stop()
+            except Exception:
+                pass
+
+        for unit, c in to_update:
+            unit.source_disk_formatter = src_fmt
+            unit.update_config(c, hw_cfg_eff, allow_disk_write=allow_write)
+
+        created_units = []
+        for c in to_create:
+            uid = c["uuid"]
+            arch_dir = self.cfg_mgr.get_camera_archive_dir(uid)
+            unit = CameraUnit(
+                c,
+                archive_dir=arch_dir,
+                inference_pool=self.inference_pool,
+                registry=self.registry,
+                hardware_cfg=hw_cfg_eff,
+                on_saved_event=self.on_saved_event,
+                allow_disk_write=allow_write,
+                source_disk_formatter=src_fmt,
+            )
+            if vis_snap is not None:
+                unit.set_visible_to_grid(uid in vis_snap)
+            created_units.append((uid, unit, bool(c.get("enabled", True))))
+
+        with self._lock:
+            for uid, unit, en in created_units:
+                if uid not in self.units:
+                    self.units[uid] = unit
                     if self._visible_grid_uuids is not None:
                         unit.set_visible_to_grid(uid in self._visible_grid_uuids)
-                    self.units[uid] = unit
-                    if self._running and c.get("enabled", True):
-                        unit.start()
-
             used_mod_ids = set()
             for c in cams:
                 if not c.get("enabled", True):
@@ -1446,13 +1550,19 @@ class CameraManager:
                 if unit is not None:
                     with unit._engines_lock:
                         used_mod_ids.update(unit.engines.keys())
+            is_running_now = self._running
+
+        if is_running_now:
+            for _uid, unit, en in created_units:
+                if en:
+                    unit.start()
 
         try:
             self.inference_pool.prune_unused_modules(used_mod_ids)
         except Exception:
             pass
 
-        if self._running:
+        if is_running_now:
             self._ensure_ai_workers()
 
     def refresh_camera_meta(self):
@@ -1502,7 +1612,9 @@ class CameraManager:
                 pass
             self._cleanup_timer = None
 
-        for t in self._ai_workers:
+        for t, ev in list(self._ai_workers):
+            ev.set()
+        for t, _ev in list(self._ai_workers):
             if t.is_alive():
                 t.join(timeout=1.5)
         self._ai_workers.clear()
@@ -1514,21 +1626,29 @@ class CameraManager:
         flush_io(timeout=3.0)
 
     def _ensure_ai_workers(self):
-        self._ai_workers = [t for t in self._ai_workers if t.is_alive()]
-        hw_cfg = (self.cfg_mgr.get_snapshot().get("hardware") or {})
+        self._ai_workers = [(t, ev) for (t, ev) in self._ai_workers if t.is_alive() and not ev.is_set()]
+        hw_cfg = (self.cfg_mgr.get_ui_fast_config().get("hardware") or {})
         provs = list(getattr(self.inference_pool, "providers", []) or [])
         is_gpu = any(p in provs for p in ("CUDAExecutionProvider", "DmlExecutionProvider"))
+        with self._lock:
+            n_units = len(self.units)
         if is_gpu:
             desired = 1
         else:
-            desired = 1 if len(self.units) <= 2 else max(1, min(2, int(hw_cfg.get("ai_threads", 2))))
-        while len(self._ai_workers) < desired and self._running:
-            t = threading.Thread(target=self._ai_scheduler_loop, daemon=True)
-            t.start()
-            self._ai_workers.append(t)
+            desired = 1 if n_units <= 2 else max(1, min(2, int(hw_cfg.get("ai_threads", 2))))
 
-    def _ai_scheduler_loop(self):
-        while self._running:
+        while len(self._ai_workers) > desired:
+            _t, ev = self._ai_workers.pop()
+            ev.set()
+
+        while len(self._ai_workers) < desired and self._running:
+            ev = threading.Event()
+            t = threading.Thread(target=self._ai_scheduler_loop, args=(ev,), daemon=True)
+            t.start()
+            self._ai_workers.append((t, ev))
+
+    def _ai_scheduler_loop(self, worker_stop_ev: threading.Event = None):
+        while self._running and not (worker_stop_ev is not None and worker_stop_ev.is_set()):
             provs = list(getattr(self.inference_pool, "providers", []) or [])
             is_gpu = any(p in provs for p in ("CUDAExecutionProvider", "DmlExecutionProvider"))
             max_batch = 8 if is_gpu else 2
@@ -1627,7 +1747,7 @@ class CameraManager:
 
                     if callable(batch_fn):
                         try:
-                            shared_res = self.inference_pool.get_module_resources(mid)
+                            shared_res = None if is_builtin else self.inference_pool.get_module_resources(mid)
                             batch_items = [
                                 {
                                     "engine": b["engine"],
@@ -1659,10 +1779,16 @@ class CameraManager:
                                 print(f"[AI Module Error '{mid}' @ {cname}]: {me}")
                                 b["plan"]["new_states"][mid] = dict(b["prev_state"] or {})
 
+                now_done = time.time()
                 for plan in wave_plans:
                     u = plan["unit"]
+                    new_sts = plan["new_states"]
+                    any_obj = any(isinstance(st, dict) and st.get("boxes") for st in new_sts.values())
                     with u._overlay_lock:
-                        u._overlay_state = plan["new_states"]
+                        u._overlay_state = new_sts
+                        if any_obj:
+                            u._last_ai_object_ts = now_done
+                    u._notify_recorders_ai_presence(u.is_ai_object_present(hold_sec=3.0))
             except Exception as e:
                 print(f"[AI Wave Scheduler Error]: {e}")
             finally:
@@ -1673,8 +1799,12 @@ class CameraManager:
         with self._lock:
             return self.units.get(cam_uuid)
 
+    def get_units_snapshot(self) -> list:
+        with self._lock:
+            return list(self.units.values())
+
     def get_ordered_enabled_units(self):
-        cams = self.cfg_mgr.get_cameras()
+        cams = self.cfg_mgr.get_ui_fast_config().get("cameras", [])
         with self._lock:
             res = []
             for c in cams:
@@ -1683,7 +1813,7 @@ class CameraManager:
             return res
 
     def get_ordered_units(self):
-        cams = self.cfg_mgr.get_cameras()
+        cams = self.cfg_mgr.get_ui_fast_config().get("cameras", [])
         with self._lock:
             res = []
             for c in cams:
@@ -1694,7 +1824,7 @@ class CameraManager:
     def get_capability_accessor(self, cap_name: str):
         return self.inference_pool.get_capability_accessor(cap_name)
 
-    def _schedule_cleanup(self, delay_sec: float = 86400.0):
+    def _schedule_cleanup(self, delay_sec: float = 3600.0):
         if not self._running:
             return
         if self._cleanup_timer is not None:
@@ -1711,7 +1841,7 @@ class CameraManager:
         if not self._running:
             return
         self.trigger_cleanup_now()
-        self._schedule_cleanup(delay_sec=86400.0)
+        self._schedule_cleanup(delay_sec=3600.0)
 
     def trigger_cleanup_now(self):
         if self.cfg_mgr.is_operator_mode():
@@ -1741,7 +1871,10 @@ class CameraManager:
                         sec = mods.get(mod_name)
                         if not isinstance(sec, dict):
                             continue
-                        days = float(sec.get("delete_older_days", 0.0) or 0.0)
+                        try:
+                            days = float(sec.get("delete_older_days", 0.0) or 0.0)
+                        except Exception:
+                            days = 0.0
                         if days <= 0:
                             continue
                         folder = os.path.join(cam_dir, mod_name)
@@ -1751,11 +1884,11 @@ class CameraManager:
                         for root_dir, dirs, files in os.walk(folder, topdown=False):
                             if not self._running:
                                 return
+                            if _is_in_staging_dir(root_dir, folder):
+                                continue
                             for fname in files:
                                 fpath = os.path.join(root_dir, fname)
                                 if unit and unit.is_archive_file_busy(mod_name, fpath):
-                                    continue
-                                if "_staging" in root_dir:
                                     continue
                                 try:
                                     if os.path.getmtime(fpath) < cutoff_ts:
@@ -1772,6 +1905,56 @@ class CameraManager:
                                         os.rmdir(dpath)
                                 except Exception:
                                     pass
+
+                # Захист від переповнення диска (min_free_disk_gb): видаляємо найстаріші архівні файли
+                min_free_gb = 0.0
+                if hasattr(self.cfg_mgr, "get_min_free_disk_gb"):
+                    min_free_gb = float(self.cfg_mgr.get_min_free_disk_gb() or 0.0)
+                if min_free_gb > 0.0:
+                    arch_root = self.cfg_mgr.get_archive_root()
+                    cams_root = os.path.join(arch_root, "cameras")
+                    if os.path.isdir(cams_root):
+                        try:
+                            free_gb = shutil.disk_usage(arch_root).free / (1024.0 ** 3)
+                        except Exception:
+                            free_gb = min_free_gb + 1.0
+                        if free_gb < min_free_gb:
+                            target_free_gb = min_free_gb + 0.5
+                            candidates = []
+                            for c in cams:
+                                uid = c["uuid"]
+                                cdir = self.cfg_mgr.get_camera_archive_dir(uid)
+                                with self._lock:
+                                    unit = self.units.get(uid)
+                                for mod_name in reg_mod_ids:
+                                    mfolder = os.path.join(cdir, mod_name)
+                                    if not os.path.isdir(mfolder):
+                                        continue
+                                    for rdir, _dirs, files in os.walk(mfolder):
+                                        if _is_in_staging_dir(rdir, mfolder):
+                                            continue
+                                        for fn in files:
+                                            fp = os.path.join(rdir, fn)
+                                            if unit and unit.is_archive_file_busy(mod_name, fp):
+                                                continue
+                                            try:
+                                                st = os.stat(fp)
+                                                candidates.append((st.st_mtime, st.st_size, fp))
+                                            except Exception:
+                                                pass
+                            candidates.sort(key=lambda x: x[0])
+                            reclaimed_bytes = 0
+                            need_bytes = int(max(0.0, target_free_gb - free_gb) * (1024.0 ** 3))
+                            for _mt, fsz, fp in candidates:
+                                if not self._running or reclaimed_bytes >= need_bytes:
+                                    break
+                                try:
+                                    os.remove(fp)
+                                    reclaimed_bytes += fsz
+                                    deleted_total += 1
+                                except Exception:
+                                    pass
+
                 if deleted_total > 0:
                     print(f"[Автоочищення] Видалено застарілих файлів: {deleted_total}")
                     if self.on_cleanup_event:
